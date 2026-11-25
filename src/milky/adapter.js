@@ -7,6 +7,8 @@ const { WebSocketServer, WebSocket } = require("ws");
 const { handlers } = require("./actions");
 const { MilkyEventTranslator } = require("./events");
 const { toIdNum, toIdKey, ensureStr, getMediaDownload } = require("./id");
+const { logStructured } = require("../logger");
+const { formatMilkyEventLog, formatMilkyApiLog } = require("../log-format");
 
 // 根据图片文件头魔数识别 MIME 类型
 function detectMediaMime(buf) {
@@ -399,12 +401,12 @@ class MilkyAdapter {
       return;
     }
 
-    console.log(`[milky] <- api: ${action}`);
     this.stats.apiCallsTotal++;
+    const startedAt = performance.now();
 
     const handler = handlers[action];
     if (!handler) {
-      console.warn(`[milky] Unknown action: ${action}`);
+      console.warn(`[milky] 未知的 API 动作: ${action}`);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ status: "failed", retcode: 1404, data: null }));
       return;
@@ -412,10 +414,29 @@ class MilkyAdapter {
 
     try {
       const data = await handler(params, this.bridge, this.eventTranslator);
+      const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
+      const formatted = formatMilkyApiLog({
+        action,
+        params,
+        result: data,
+        durationMs,
+        source: "api",
+        translator: this.eventTranslator,
+      });
+      logStructured("info", formatted.tag, formatted.text, formatted.detail);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ status: "ok", retcode: 0, data }, mapReplacer));
     } catch (e) {
-      console.error(`[milky] Action ${action} error:`, e.message);
+      const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
+      const formatted = formatMilkyApiLog({
+        action,
+        params,
+        error: e.message || "执行失败",
+        durationMs,
+        source: "api",
+        translator: this.eventTranslator,
+      });
+      logStructured("error", formatted.tag, formatted.text, formatted.detail);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ status: "failed", retcode: 1400, message: e.message || "执行失败", data: null }));
     }
@@ -449,6 +470,8 @@ class MilkyAdapter {
 
   _broadcast(event) {
     this.stats.eventsTotal++;
+    const formatted = formatMilkyEventLog(event);
+    logStructured("info", formatted.tag, formatted.text, formatted.detail);
     const payload = JSON.stringify(event, mapReplacer);
 
     for (const sub of this.eventSubscribers) {
@@ -547,25 +570,45 @@ class MilkyAdapter {
     }
 
     this.stats.apiCallsTotal++;
-    console.log(`[milky] <- console-debug: ${action}`);
+    const startedAt = performance.now();
 
     const handler = handlers[action];
     if (!handler) {
+      console.warn(`[milky] [调试] 未知的 API 动作: ${action}`);
       return {
         httpStatus: 200,
         body: { status: "failed", retcode: 1404, message: `未知的 API 动作: ${action}`, data: null },
       };
     }
 
+    const safeParams = params && typeof params === "object" ? params : {};
     try {
-      const safeParams = params && typeof params === "object" ? params : {};
       const data = await handler(safeParams, this.bridge, this.eventTranslator);
+      const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
+      const formatted = formatMilkyApiLog({
+        action,
+        params: safeParams,
+        result: data,
+        durationMs,
+        source: "console-debug",
+        translator: this.eventTranslator,
+      });
+      logStructured("info", formatted.tag, formatted.text, formatted.detail);
       return {
         httpStatus: 200,
         body: { status: "ok", retcode: 0, data },
       };
     } catch (e) {
-      console.error(`[milky] 调试动作 ${action} 异常:`, e.message);
+      const durationMs = Math.round((performance.now() - startedAt) * 100) / 100;
+      const formatted = formatMilkyApiLog({
+        action,
+        params: safeParams,
+        error: e.message || "执行失败",
+        durationMs,
+        source: "console-debug",
+        translator: this.eventTranslator,
+      });
+      logStructured("error", formatted.tag, formatted.text, formatted.detail);
       return {
         httpStatus: 200,
         body: { status: "failed", retcode: 1400, message: e.message || "执行失败", data: null },

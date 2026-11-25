@@ -1,6 +1,6 @@
 "use strict";
 
-const { installLogger } = require("./logger");
+const { installLogger, logStructured } = require("./logger");
 installLogger();
 
 const { Bridge } = require("./bridge");
@@ -59,7 +59,13 @@ async function main() {
   const config = parseConfig();
 
   console.log(`=== waylay v${VERSION} ===`);
-  console.log(`[main] Config:`, JSON.stringify(config, null, 2));
+  const safeConfig = { ...config, milkyToken: config.milkyToken ? "***" : "" };
+  logStructured(
+    "info",
+    "main",
+    `启动配置 · Bridge ${config.host}:${config.port}${config.milkyPort ? ` · Milky ${config.milkyHost}:${config.milkyPort}` : ""}${config.milkyToken ? " (已启用鉴权)" : ""}`,
+    JSON.stringify(safeConfig, null, 2)
+  );
 
   const bridge = new Bridge(config);
 

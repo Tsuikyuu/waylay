@@ -6,7 +6,7 @@ const path = require("path");
 const { WebSocketServer, WebSocket } = require("ws");
 const { randomUUID } = require("crypto");
 const { VERSION } = require("./version");
-const { getLogs, clearLogs, subscribeLogs } = require("./logger");
+const { getLogs, getDebugLogCount, clearLogs, subscribeLogs } = require("./logger");
 
 const SERVER_VERSION = "qq-bridge/" + VERSION;
 const SERVER_START_MS = Date.now();
@@ -328,9 +328,14 @@ class BridgeServer {
       return;
     }
 
-    // 读取历史缓冲日志
+    // 读取历史缓冲日志（默认仅返回人类可读日志，传入 include_debug=1 时附带底层内核调试日志）
     if (req.method === "GET" && urlPath === "/api/logs") {
-      sendJson(res, 200, { logs: getLogs() });
+      const qs = new URL(req.url || "/", "http://localhost").searchParams;
+      const includeDebug = qs.get("include_debug") === "1" || qs.get("include_debug") === "true";
+      sendJson(res, 200, {
+        logs: getLogs({ includeDebug }),
+        debug_count: getDebugLogCount(),
+      });
       return;
     }
 
@@ -341,10 +346,13 @@ class BridgeServer {
       return;
     }
 
-    // SSE 实时日志推送流
+    // SSE 实时日志推送流（默认仅推送 info/warn/error，传入 include_debug=1 时推送 debug）
     if (req.method === "GET" && urlPath === "/api/logs/stream") {
+      const qs = new URL(req.url || "/", "http://localhost").searchParams;
+      const includeDebug = qs.get("include_debug") === "1" || qs.get("include_debug") === "true";
       this._openSseStream(req, res, (send) => {
         return subscribeLogs((entry) => {
+          if (!includeDebug && entry.level === "debug") return;
           send("log", JSON.stringify(entry));
         });
       });

@@ -5,6 +5,8 @@ const os = require("os");
 const fs = require("fs");
 const { createListener } = require("./listener");
 const { resolveProfile } = require("./qq-profiles");
+const { logDebug } = require("./logger");
+const { formatKernelEventDebug } = require("./log-format");
 
 const CMD_TRACE_TAG = "___";
 
@@ -41,12 +43,9 @@ class Bridge {
   // --- Event handler ---
 
   _onEvent(event) {
-    // Log all listener callbacks for debugging
-    const dataStr = JSON.stringify(event.data);
-    const isMediaEvent = /[Rr]ich[Mm]edia|[Uu]pload|[Tt]ransfer/.test(event.eventName);
-    const maxLen = isMediaEvent ? 2000 : 200;
-    const preview = dataStr && dataStr.length > maxLen ? dataStr.substring(0, maxLen) + "..." : dataStr;
-    console.log(`[event] ${event.listenerName}/${event.eventName} ${preview}`);
+    // 底层 NTQQ 内核回调归入 debug 级别并隔离存储，避免刷屏污染业务日志
+    const { text, detail } = formatKernelEventDebug(event.listenerName, event.eventName, event.data);
+    logDebug("kernel", text, detail);
 
     if (event.eventName === "onKickedOffLine") {
       this._handleKickedOffLine(event.data);
