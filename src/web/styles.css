@@ -1110,19 +1110,35 @@ body {
   border-radius: var(--radius);
   background-color: var(--code-bg);
   overflow-y: auto;
-  font-family: var(--font-mono);
-  font-size: 12px;
-  line-height: 1.65;
-  padding: 8px 0;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.55;
+  padding: 6px 0;
+}
+
+.log-item {
+  border-bottom: 1px solid transparent;
+}
+
+.log-item.is-expanded {
+  border-bottom-color: var(--border);
+  background-color: var(--background);
+}
+
+.log-item--debug {
+  opacity: 0.78;
 }
 
 .log-row {
   display: grid;
-  grid-template-columns: 76px 56px 86px minmax(0, 1fr);
+  grid-template-columns: 70px 56px 76px minmax(0, 1fr);
   gap: 10px;
-  padding: 3px 14px;
-  border-bottom: 1px solid transparent;
+  padding: 5px 14px;
   align-items: baseline;
+}
+
+.log-row.has-detail {
+  cursor: pointer;
 }
 
 .log-row:hover {
@@ -1130,11 +1146,14 @@ body {
 }
 
 .log-time {
+  font-family: var(--font-mono);
+  font-size: 12px;
   color: var(--muted-foreground);
   user-select: none;
 }
 
 .log-lvl {
+  font-family: var(--font-mono);
   font-size: 10.5px;
   font-weight: 600;
   text-transform: uppercase;
@@ -1142,6 +1161,11 @@ body {
   border-radius: 4px;
   text-align: center;
   border: 1px solid var(--border);
+  color: var(--muted-foreground);
+}
+
+.log-lvl--debug {
+  border-style: dashed;
   color: var(--muted-foreground);
 }
 
@@ -1157,16 +1181,125 @@ body {
 }
 
 .log-tag {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background-color: var(--secondary);
   color: var(--muted-foreground);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.log-tag--msg {
+  background-color: var(--primary);
+  color: var(--primary-foreground);
+}
+
+.log-tag--debug {
+  background-color: transparent;
+  border: 1px dashed var(--border);
+  color: var(--muted-foreground);
+}
+
+.log-msg-wrap {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
 .log-msg {
   color: var(--foreground);
-  word-break: break-all;
+  word-break: break-word;
+  overflow-wrap: anywhere;
   white-space: pre-wrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.log-msg--mono {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+
+.log-expand-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--background);
+  color: var(--muted-foreground);
+  border-radius: 4px;
+  height: 20px;
+  padding: 0 6px;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.log-expand-btn:hover {
+  background-color: var(--secondary);
+  color: var(--foreground);
+}
+
+.log-expand-chevron {
+  display: inline-flex;
+  transition: transform 140ms ease;
+}
+
+.log-expand-chevron svg {
+  width: 11px;
+  height: 11px;
+}
+
+.log-item.is-expanded .log-expand-chevron {
+  transform: rotate(180deg);
+}
+
+.log-detail-panel {
+  display: none;
+  margin: 2px 14px 10px 232px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background-color: var(--code-bg);
+  overflow: hidden;
+}
+
+.log-item.is-expanded .log-detail-panel {
+  display: block;
+}
+
+.log-detail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 10px;
+  border-bottom: 1px solid var(--border);
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+  font-family: var(--font-mono);
+}
+
+.log-detail-pre {
+  margin: 0;
+  padding: 10px 12px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  max-height: 260px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .empty-state {
@@ -1531,9 +1664,12 @@ body {
     height: auto;
   }
   .log-row {
-    grid-template-columns: 68px 50px minmax(0, 1fr);
+    grid-template-columns: 64px 50px minmax(0, 1fr);
   }
   .log-tag {
     display: none;
+  }
+  .log-detail-panel {
+    margin-left: 14px;
   }
 }

@@ -18,9 +18,11 @@
     logFilterLevel: "all",
     logFilterTag: "all",
     logKeyword: "",
+    logShowDebug: false,
     logAutoScroll: true,
     logPaused: false,
-    logTagsKnown: new Set(["main", "bridge", "server", "milky", "event", "profiles"]),
+    logExpandedIds: new Set(),
+    logTagsKnown: new Set(["msg", "milky", "bridge", "server", "main", "profiles", "kernel"]),
     logEventSource: null,
 
     // Milky API 调试状态
@@ -51,7 +53,7 @@
     },
     logs: {
       title: "实时日志跟踪",
-      subtitle: "通过 SSE 流实时观测内核事件、桥接通信与适配器日志",
+      subtitle: "实时查看消息收发、API 调用与系统运行状态，支持展开详情与按需开启底层内核调试",
     },
     milky: {
       title: "Milky 调试台",
@@ -524,8 +526,44 @@
   // ==================== 3. 实时日志跟踪模块 ====================
 
   let logTagSelect = null;
+  let logLevelSelect = null;
+  let logDebugSwitch = null;
+
+  const LOG_TAG_LABELS = {
+    msg: "消息",
+    milky: "Milky",
+    bridge: "QQ内核",
+    server: "控制台",
+    main: "启动",
+    profiles: "适配",
+    kernel: "底层事件",
+    event: "底层事件",
+    listener: "监听器",
+    "milky-actions": "Milky动作",
+    "milky-events": "Milky事件",
+    "milky-message": "富媒体",
+    hook: "引导",
+    app: "应用",
+  };
+
+  function getLogTagLabel(tag) {
+    return LOG_TAG_LABELS[tag] || tag || "应用";
+  }
+
+  function formatLogDetailHtml(detailStr) {
+    if (typeof detailStr !== "string" || !detailStr) return "";
+    try {
+      const parsed = JSON.parse(detailStr);
+      return UI.highlightJson(JSON.stringify(parsed, null, 2));
+    } catch {
+      return UI.escapeHtml(detailStr);
+    }
+  }
 
   function matchesLogFilter(entry) {
+    if (!state.logShowDebug && entry.level === "debug") {
+      return false;
+    }
     if (state.logFilterLevel !== "all" && entry.level !== state.logFilterLevel) {
       return false;
     }
@@ -534,16 +572,25 @@
     }
     if (state.logKeyword) {
       const kw = state.logKeyword.toLowerCase();
-      const hitText = (entry.raw || "").toLowerCase().includes(kw);
-      const hitTag = (entry.tag || "").toLowerCase().includes(kw);
-      if (!hitText && !hitTag) return false;
+      const hitText = (entry.text || "").toLowerCase().includes(kw) || (entry.raw || "").toLowerCase().includes(kw);
+      const hitTag = (entry.tag || "").toLowerCase().includes(kw) || getLogTagLabel(entry.tag).toLowerCase().includes(kw);
+      const hitDetail = typeof entry.detail === "string" && entry.detail.toLowerCase().includes(kw);
+      if (!hitText && !hitTag && !hitDetail) return false;
     }
     return true;
   }
 
   function createLogRowNode(entry) {
+    const hasDetail = typeof entry.detail === "string" && entry.detail.length > 0;
+    const isExpanded = hasDetail && state.logExpandedIds.has(entry.id);
+
+    const item = document.createElement("div");
+    item.className = "log-item"
+      + (entry.level === "debug" ? " log-item--debug" : "")
+      + (isExpanded ? " is-expanded" : "");
+
     const row = document.createElement("div");
-    row.className = "log-row";
+    row.className = "log-row" + (hasDetail ? " has-detail" : "");
 
     const timeSpan = document.createElement("span");
     timeSpan.className = "log-time";
@@ -552,22 +599,111 @@
     const lvlSpan = document.createElement("span");
     lvlSpan.className = entry.level === "error"
       ? "log-lvl log-lvl--error"
-      : (entry.level === "warn" ? "log-lvl log-lvl--warn" : "log-lvl");
+      : (entry.level === "warn"
+        ? "log-lvl log-lvl--warn"
+        : (entry.level === "debug" ? "log-lvl log-lvl--debug" : "log-lvl"));
     lvlSpan.textContent = entry.level;
 
     const tagSpan = document.createElement("span");
-    tagSpan.className = "log-tag";
-    tagSpan.textContent = `[${entry.tag}]`;
+    tagSpan.className = entry.tag === "msg"
+      ? "log-tag log-tag--msg"
+      : (entry.level === "debug" ? "log-tag log-tag--debug" : "log-tag");
+    tagSpan.textContent = getLogTagLabel(entry.tag);
+    tagSpan.title = `[${entry.tag}]`;
+
+    const msgWrap = document.createElement("div");
+    msgWrap.className = "log-msg-wrap";
 
     const msgSpan = document.createElement("span");
-    msgSpan.className = "log-msg";
+    msgSpan.className = entry.level === "debug" ? "log-msg log-msg--mono" : "log-msg";
     msgSpan.textContent = entry.text;
+    msgWrap.appendChild(msgSpan);
+
+    let detailPanel = null;
+    let expandBtn = null;
+
+    if (hasDetail) {
+      expandBtn = document.createElement("button");
+      expandBtn.type = "button";
+      expandBtn.className = "log-expand-btn";
+      expandBtn.innerHTML = `<span>${isExpanded ? "收起" : "详情"}</span><span class="log-expand-chevron">${UI.ICONS.chevronDown}</span>`;
+      msgWrap.appendChild(expandBtn);
+
+      const ensureDetailPanel = () => {
+        if (detailPanel) return detailPanel;
+        detailPanel = document.createElement("div");
+        detailPanel.className = "log-detail-panel";
+
+        const head = document.createElement("div");
+        head.className = "log-detail-head";
+
+        const meta = document.createElement("span");
+        meta.textContent = `结构化载荷 · [${entry.tag}]`;
+
+        const copyBtn = document.createElement("button");
+        copyBtn.type = "button";
+        copyBtn.className = "sh-btn sh-btn--ghost sh-btn--sm";
+        copyBtn.style.height = "24px";
+        copyBtn.style.padding = "0 8px";
+        copyBtn.innerHTML = `${UI.ICONS.copy}<span>复制载荷</span>`;
+        copyBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          let copyVal = entry.detail;
+          try {
+            copyVal = JSON.stringify(JSON.parse(entry.detail), null, 2);
+          } catch {}
+          UI.copyText(copyVal, "已复制日志详情载荷");
+        });
+
+        head.appendChild(meta);
+        head.appendChild(copyBtn);
+
+        const pre = document.createElement("pre");
+        pre.className = "log-detail-pre";
+        pre.innerHTML = formatLogDetailHtml(entry.detail);
+
+        detailPanel.appendChild(head);
+        detailPanel.appendChild(pre);
+        item.appendChild(detailPanel);
+        return detailPanel;
+      };
+
+      const toggleExpand = () => {
+        const next = !state.logExpandedIds.has(entry.id);
+        if (next) {
+          state.logExpandedIds.add(entry.id);
+          ensureDetailPanel();
+          item.classList.add("is-expanded");
+          expandBtn.querySelector("span").textContent = "收起";
+        } else {
+          state.logExpandedIds.delete(entry.id);
+          item.classList.remove("is-expanded");
+          expandBtn.querySelector("span").textContent = "详情";
+        }
+      };
+
+      expandBtn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        toggleExpand();
+      });
+
+      row.addEventListener("click", () => {
+        const sel = window.getSelection && window.getSelection().toString();
+        if (sel) return;
+        toggleExpand();
+      });
+
+      if (isExpanded) {
+        ensureDetailPanel();
+      }
+    }
 
     row.appendChild(timeSpan);
     row.appendChild(lvlSpan);
     row.appendChild(tagSpan);
-    row.appendChild(msgSpan);
-    return row;
+    row.appendChild(msgWrap);
+    item.appendChild(row);
+    return item;
   }
 
   function renderAllLogs() {
@@ -603,14 +739,19 @@
   function syncTagSelectOptions() {
     const opts = [{ value: "all", label: "全部模块" }];
     for (const tag of state.logTagsKnown) {
-      opts.push({ value: tag, label: `[${tag}]` });
+      if (!state.logShowDebug && (tag === "kernel" || tag === "event")) continue;
+      opts.push({ value: tag, label: getLogTagLabel(tag), sub: `[${tag}]` });
     }
     logTagSelect.setOptions(opts);
   }
 
+  function getLogsApiQuery() {
+    return state.logShowDebug ? "?include_debug=1" : "";
+  }
+
   async function loadInitialLogs() {
     try {
-      const resp = await fetch("/api/logs");
+      const resp = await fetch(`/api/logs${getLogsApiQuery()}`);
       const data = await resp.json();
       if (Array.isArray(data.logs)) {
         state.logs = data.logs;
@@ -633,7 +774,7 @@
       state.logEventSource.close();
     }
     const badge = document.getElementById("log-stream-badge");
-    const es = new EventSource("/api/logs/stream");
+    const es = new EventSource(`/api/logs/stream${getLogsApiQuery()}`);
     state.logEventSource = es;
 
     es.onopen = () => {
@@ -648,8 +789,10 @@
       try {
         const entry = JSON.parse(ev.data);
         state.logs.push(entry);
-        if (state.logs.length > 800) {
-          state.logs.shift();
+        const cap = state.logShowDebug ? 1100 : 800;
+        if (state.logs.length > cap) {
+          const removed = state.logs.shift();
+          if (removed) state.logExpandedIds.delete(removed.id);
         }
         if (entry.tag && !state.logTagsKnown.has(entry.tag)) {
           state.logTagsKnown.add(entry.tag);
@@ -660,7 +803,7 @@
           const empty = viewport.querySelector(".empty-state");
           if (empty) viewport.innerHTML = "";
           viewport.appendChild(createLogRowNode(entry));
-          while (viewport.childElementCount > 800) {
+          while (viewport.childElementCount > cap) {
             viewport.removeChild(viewport.firstElementChild);
           }
           const matchedCount = state.logs.filter(matchesLogFilter).length;
@@ -678,21 +821,44 @@
     };
   }
 
+  function setLogDebugEnabled(enabled) {
+    state.logShowDebug = enabled === true;
+    if (!state.logShowDebug) {
+      if (state.logFilterLevel === "debug") {
+        state.logFilterLevel = "all";
+        if (logLevelSelect) logLevelSelect.setValue("all", true);
+      }
+      if (state.logFilterTag === "kernel" || state.logFilterTag === "event") {
+        state.logFilterTag = "all";
+        if (logTagSelect) logTagSelect.setValue("all", true);
+      }
+    }
+    syncTagSelectOptions();
+    connectLogStream();
+    loadInitialLogs();
+  }
+
   function initLogsModule() {
-    const levelSelect = UI.createSelect({
+    logLevelSelect = UI.createSelect({
       value: "all",
       options: [
         { value: "all", label: "全部级别" },
         { value: "info", label: "INFO 信息" },
         { value: "warn", label: "WARN 警告" },
         { value: "error", label: "ERROR 错误" },
+        { value: "debug", label: "DEBUG 调试" },
       ],
       onChange(val) {
         state.logFilterLevel = val;
+        if (val === "debug" && !state.logShowDebug) {
+          if (logDebugSwitch) logDebugSwitch.setChecked(true, true);
+          setLogDebugEnabled(true);
+          return;
+        }
         renderAllLogs();
       },
     });
-    document.getElementById("log-level-select-mount").appendChild(levelSelect.el);
+    document.getElementById("log-level-select-mount").appendChild(logLevelSelect.el);
 
     logTagSelect = UI.createSelect({
       value: "all",
@@ -704,6 +870,15 @@
     });
     syncTagSelectOptions();
     document.getElementById("log-tag-select-mount").appendChild(logTagSelect.el);
+
+    logDebugSwitch = UI.createSwitch({
+      checked: false,
+      label: "内核调试",
+      onChange(checked) {
+        setLogDebugEnabled(checked);
+      },
+    });
+    document.getElementById("log-debug-mount").appendChild(logDebugSwitch.el);
 
     const autoScrollSwitch = UI.createSwitch({
       checked: true,
@@ -739,7 +914,7 @@
     document.getElementById("btn-copy-logs").addEventListener("click", () => {
       const lines = state.logs
         .filter(matchesLogFilter)
-        .map((e) => `${formatClock(e.ts)} [${e.level.toUpperCase()}] [${e.tag}] ${e.text}`)
+        .map((e) => `${formatClock(e.ts)} [${e.level.toUpperCase()}] [${getLogTagLabel(e.tag)}] ${e.text}`)
         .join("\n");
       if (!lines) {
         UI.toast({ title: "当前没有可复制的日志" });
@@ -757,6 +932,7 @@
           try {
             await fetch("/api/logs/clear", { method: "POST" });
             state.logs = [];
+            state.logExpandedIds.clear();
             renderAllLogs();
             UI.toast({ title: "日志已清空" });
           } catch {
