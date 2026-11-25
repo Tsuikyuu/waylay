@@ -51,6 +51,9 @@ class MilkyAdapter {
     this._pendingDownloads = new Map();
     this.stats = { eventsTotal: 0, apiCallsTotal: 0 };
     this._memberPreloaded = false;
+    const rawPingMs = Number(config.wsPingInterval);
+    this.wsPingInterval = Number.isFinite(rawPingMs) && rawPingMs > 0 ? rawPingMs : 30000;
+    this._wsHeartbeatTimer = null;
   }
 
   _isLoginReady() {
@@ -76,17 +79,25 @@ class MilkyAdapter {
     this.httpServer = http.createServer((req, res) => this._handleHttp(req, res));
 
     this.wss = new WebSocketServer({ noServer: true });
-    this.wss.on("connection", (ws) => {
+    this.wss.on("connection", (ws, req) => {
+      const remote = (req && req.socket && req.socket.remoteAddress) || "unknown";
       ws._boundUin = toIdKey(this.bridge.selfInfo.uin);
       ws._boundNick = ensureStr(this.bridge.selfInfo.nickName, "");
-      console.log(`[milky] WebSocket client connected (uin=${ws._boundUin})`);
+      ws._isAlive = true;
+      console.log(`[milky] WebSocket client connected (uin=${ws._boundUin}, remote=${remote})`);
       this.wsClients.add(ws);
-      ws.on("close", () => {
-        console.log("[milky] WebSocket client disconnected");
+      ws.on("pong", () => {
+        ws._isAlive = true;
+      });
+      ws.on("close", (code, reason) => {
+        const reasonStr = reason ? reason.toString() : "";
+        console.log(
+          `[milky] WebSocket client disconnected (remote=${remote}, code=${code}${reasonStr ? `, reason=${reasonStr}` : ""})`
+        );
         this.wsClients.delete(ws);
       });
       ws.on("error", (e) => {
-        console.error("[milky] WebSocket error:", e.message);
+        console.error(`[milky] WebSocket error (remote=${remote}):`, e.message);
         this.wsClients.delete(ws);
       });
     });
@@ -108,18 +119,75 @@ class MilkyAdapter {
         socket.destroy();
         return;
       }
+      socket.setKeepAlive(true, this.wsPingInterval);
+      socket.setNoDelay(true);
       this.wss.handleUpgrade(req, socket, head, (ws) => {
         this.wss.emit("connection", ws, req);
       });
     });
 
+    this.httpServer.on("close", () => {
+      this._stopWsHeartbeat();
+    });
+
     return new Promise((resolve, reject) => {
       this.httpServer.listen(this.config.port, this.config.host || "0.0.0.0", () => {
+        this._startWsHeartbeat();
         console.log(`[milky] HTTP/WS/SSE listening on ${this.config.host || "0.0.0.0"}:${this.config.port}`);
         resolve();
       });
       this.httpServer.on("error", reject);
     });
+  }
+
+  _startWsHeartbeat() {
+    this._stopWsHeartbeat();
+    this._wsHeartbeatTimer = setInterval(() => {
+      for (const ws of this.wsClients) {
+        if (ws.readyState !== WebSocket.OPEN) {
+          this.wsClients.delete(ws);
+          continue;
+        }
+        if (ws._isAlive === false) {
+          console.warn("[milky] WebSocket client ping timeout, terminating");
+          this.wsClients.delete(ws);
+          try { ws.terminate(); } catch {}
+          continue;
+        }
+        ws._isAlive = false;
+        try {
+          ws.ping();
+        } catch (e) {
+          console.warn("[milky] WebSocket ping failed:", e.message);
+          this.wsClients.delete(ws);
+          try { ws.terminate(); } catch {}
+        }
+      }
+    }, this.wsPingInterval);
+    if (typeof this._wsHeartbeatTimer.unref === "function") {
+      this._wsHeartbeatTimer.unref();
+    }
+  }
+
+  _stopWsHeartbeat() {
+    if (this._wsHeartbeatTimer) {
+      clearInterval(this._wsHeartbeatTimer);
+      this._wsHeartbeatTimer = null;
+    }
+  }
+
+  async stop() {
+    this._stopWsHeartbeat();
+    for (const ws of this.wsClients) {
+      try { ws.terminate(); } catch {}
+    }
+    this.wsClients.clear();
+    if (this.wss) {
+      try { this.wss.close(); } catch {}
+    }
+    if (this.httpServer) {
+      await new Promise((resolve) => this.httpServer.close(() => resolve()));
+    }
   }
 
   // ---- HTTP 请求分发 ----
@@ -401,7 +469,15 @@ class MilkyAdapter {
 
     for (const ws of this.wsClients) {
       if (ws.readyState === WebSocket.OPEN) {
-        ws.send(payload);
+        ws.send(payload, (err) => {
+          if (err) {
+            console.warn("[milky] WebSocket send error:", err.message);
+            this.wsClients.delete(ws);
+            try { ws.terminate(); } catch {}
+          }
+        });
+      } else {
+        this.wsClients.delete(ws);
       }
     }
 
