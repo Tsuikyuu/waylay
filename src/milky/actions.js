@@ -556,41 +556,53 @@ handlers.quit_group = async (params, bridge) => {
   return {};
 };
 
-// ---- 戳一戳 API ----
+// ---- 戳一戳 API (KernelMsgService.sendNudge) ----
 
-handlers.send_group_nudge = async (params, bridge, eventTranslator) => {
-  if (!bridge.session) return {};
+handlers.send_group_nudge = async (params, bridge) => {
+  if (!bridge.session) throw new Error("Session not ready");
+  const groupIdStr = toIdKey(params.group_id);
   const userIdStr = toIdKey(params.user_id);
-  let uid = eventTranslator.getUidByUin(userIdStr);
-  if (!uid) {
-    try {
-      const r = await bridge.session.getProfileService().getUidByUin("FriendsServiceImpl", [userIdStr]);
-      uid = r?.uidInfo?.get(userIdStr);
-    } catch {}
+  if (toIdNum(params.group_id) <= 0 || toIdNum(params.user_id) <= 0) {
+    throw new Error("Invalid group_id or user_id");
   }
-  if (!uid) uid = userIdStr;
-  try {
-    const groupService = bridge.session.getGroupService();
-    if (typeof groupService.sendPoke === "function") {
-      await groupService.sendPoke(toIdKey(params.group_id), uid);
-    }
-  } catch (e) {
-    console.error("[milky-actions] send_group_nudge 出错:", e.message);
+  const msgService = bridge.session.getMsgService();
+  if (typeof msgService.sendNudge !== "function") {
+    throw new Error("KernelMsgService.sendNudge is not available");
+  }
+  const peer = { chatType: 2, peerUid: groupIdStr, guildId: "" };
+  const res = await msgService.sendNudge(peer, userIdStr, groupIdStr);
+  if (res && typeof res.result === "number" && res.result !== 0) {
+    throw new Error(res.errMsg || `sendNudge failed (result=${res.result})`);
   }
   return {};
 };
 
 handlers.send_friend_nudge = async (params, bridge, eventTranslator) => {
-  if (!bridge.session) return {};
-  const userIdStr = toIdKey(params.user_id);
-  const uid = eventTranslator.getUidByUin(userIdStr) || userIdStr;
-  try {
-    const msgService = bridge.session.getMsgService();
-    if (typeof msgService.sendPoke === "function") {
-      await msgService.sendPoke(uid);
-    }
-  } catch (e) {
-    console.error("[milky-actions] send_friend_nudge 出错:", e.message);
+  if (!bridge.session) throw new Error("Session not ready");
+  const friendUinStr = toIdKey(params.user_id);
+  if (toIdNum(params.user_id) <= 0) {
+    throw new Error("Invalid user_id");
+  }
+  let peerUid = eventTranslator.getUidByUin(friendUinStr);
+  if (!peerUid) {
+    try {
+      const r = await bridge.session.getProfileService().getUidByUin("FriendsServiceImpl", [friendUinStr]);
+      peerUid = r?.uidInfo?.get(friendUinStr);
+    } catch {}
+  }
+  if (!peerUid) {
+    throw new Error(`Unable to resolve uid for friend ${friendUinStr}`);
+  }
+  const msgService = bridge.session.getMsgService();
+  if (typeof msgService.sendNudge !== "function") {
+    throw new Error("KernelMsgService.sendNudge is not available");
+  }
+  const selfUinStr = toIdKey(bridge.selfInfo && bridge.selfInfo.uin);
+  const targetUinStr = params.is_self && toIdNum(selfUinStr) > 0 ? selfUinStr : friendUinStr;
+  const peer = { chatType: 1, peerUid, guildId: "" };
+  const res = await msgService.sendNudge(peer, targetUinStr, friendUinStr);
+  if (res && typeof res.result === "number" && res.result !== 0) {
+    throw new Error(res.errMsg || `sendNudge failed (result=${res.result})`);
   }
   return {};
 };
