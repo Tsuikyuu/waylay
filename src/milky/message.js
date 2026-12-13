@@ -286,23 +286,15 @@ function convertElementToMilky(el, msg, uinByUidResolver, mediaUrlBuilder) {
   if (el.marketFaceElement) {
     const mf = el.marketFaceElement;
     const emojiId = typeof mf.emojiId === "string" ? mf.emojiId : "";
-    const summary = typeof mf.faceName === "string" && mf.faceName !== "" ? mf.faceName : "[商城表情]";
-    if (emojiId.length < 2) {
-      return { type: "text", data: { text: summary } };
-    }
     const dir = emojiId.substring(0, 2);
-    // 将商城表情输出为 sticker 类型的图片段并使用 300x300.png 明文资源链接，兼容未实现 market_face 的下游适配器
-    const tempUrl = `https://gxh.vip.qq.com/club/item/parcel/item/${dir}/${emojiId}/300x300.png`;
-    recordResourceUrl(emojiId, tempUrl);
     return {
-      type: "image",
+      type: "market_face",
       data: {
-        resource_id: emojiId,
-        temp_url: tempUrl,
-        width: toIdNum(mf.imageWidth) || 300,
-        height: toIdNum(mf.imageHeight) || 300,
-        summary,
-        sub_type: "sticker",
+        emoji_package_id: toIdNum(mf.emojiPackageId),
+        emoji_id: emojiId,
+        key: ensureStr(mf.key, ""),
+        summary: typeof mf.faceName === "string" && mf.faceName !== "" ? mf.faceName : "[商城表情]",
+        url: emojiId.length >= 2 ? `https://gxh.vip.qq.com/club/item/parcel/item/${dir}/${emojiId}/raw300.gif` : "",
       },
     };
   }

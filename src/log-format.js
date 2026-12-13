@@ -92,6 +92,9 @@ function formatSegmentsSummary(segments, maxLen = MAX_TEXT_PREVIEW) {
       case "face":
         parts.push(d.face_id !== undefined ? `[QQ表情#${d.face_id}]` : "[QQ表情]");
         break;
+      case "market_face":
+        parts.push(d.summary || "[商城表情]");
+        break;
       case "record":
         parts.push(d.duration ? `[语音 ${d.duration}s]` : "[语音]");
         break;

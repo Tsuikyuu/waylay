@@ -23,9 +23,10 @@ test("formatSegmentsSummary 将混合消息段转换为简洁人类可读文本"
     { type: "text", data: { text: "晚上吃什么？\n火锅吗" } },
     { type: "image", data: { sub_type: "normal", summary: "[图片]" } },
     { type: "image", data: { sub_type: "sticker", summary: "[滑稽]" } },
+    { type: "market_face", data: { emoji_package_id: 245132, emoji_id: "8eac", key: "k", summary: "[吃瓜]" } },
     { type: "file", data: { file_name: "menu.pdf", file_size: 2048 } },
   ]);
-  assert.strictEqual(text, "[回复 #431218] @10001 晚上吃什么？ 火锅吗 [图片] [滑稽] [文件: menu.pdf (2.0 KB)]");
+  assert.strictEqual(text, "[回复 #431218] @10001 晚上吃什么？ 火锅吗 [图片] [滑稽] [吃瓜] [文件: menu.pdf (2.0 KB)]");
 });
 
 test("formatMilkyEventLog 格式化群聊消息、撤回、禁言及空数据兜底", () => {
