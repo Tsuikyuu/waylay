@@ -7,6 +7,7 @@ const { createListener } = require("./listener");
 const { resolveProfile } = require("./qq-profiles");
 const { logDebug } = require("./logger");
 const { formatKernelEventDebug } = require("./log-format");
+const { SystemEmojiExporter } = require("./system-emojis");
 
 const CMD_TRACE_TAG = "___";
 
@@ -23,6 +24,7 @@ class Bridge {
     this.selfInfo = { uin: "", uid: "", nickName: "" };
     this.server = null; // 构造后由外部注入
     this.milkyAdapter = null; // 构造后由外部注入
+    this.emojiExporter = new SystemEmojiExporter(this);
 
     this.appDir = config.qqResourceAppDir || "/opt/QQ/resources/app";
     this.packageJSON = JSON.parse(
@@ -609,6 +611,11 @@ class Bridge {
     }
     this._quickLogin(uin);
     return true;
+  }
+
+  /** 从 NTQQ BaseEmojiService 导出一手系统表情定义 */
+  async exportSystemEmojis(options) {
+    return await this.emojiExporter.exportSystemEmojis(options);
   }
 
   // --- Helpers ---

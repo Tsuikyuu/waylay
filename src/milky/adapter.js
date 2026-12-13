@@ -239,6 +239,12 @@ class MilkyAdapter {
       return;
     }
 
+    // 导出 NTQQ 一手系统表情定义（复用 MILKY_TOKEN 鉴权，便于仅开放 Milky 端口的部署直接同步）
+    if (req.method === "GET" && url.pathname === "/emojis/system") {
+      this._handleSystemEmojisExport(res, url);
+      return;
+    }
+
     // 健康检查
     if (req.method === "GET" && url.pathname === "/") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -248,6 +254,36 @@ class MilkyAdapter {
 
     res.writeHead(404, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ status: "failed", retcode: 1404, data: null }));
+  }
+
+  async _handleSystemEmojisExport(res, url) {
+    if (!this.bridge || typeof this.bridge.exportSystemEmojis !== "function") {
+      res.writeHead(503, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ status: "failed", retcode: 1503, message: "Bridge not ready", data: null }));
+      return;
+    }
+    try {
+      const qs = url.searchParams;
+      const data = await this.bridge.exportSystemEmojis({
+        refresh: qs.get("refresh") ?? false,
+        min_max_id: qs.get("min_max_id") ?? undefined,
+        batch_size: qs.get("batch_size") ?? undefined,
+        pause_ms: qs.get("pause_ms") ?? undefined,
+      });
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
+      res.end(JSON.stringify(data, mapReplacer));
+    } catch (e) {
+      const status = e && e.code === "SERVICE_UNAVAILABLE" ? 503 : 500;
+      res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(
+        JSON.stringify({
+          status: "failed",
+          retcode: status === 503 ? 1503 : 1500,
+          message: (e && e.message) || "Export system emojis failed",
+          data: null,
+        })
+      );
+    }
   }
 
   async _handleMediaRequest(res, token) {

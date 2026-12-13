@@ -406,6 +406,30 @@ class BridgeServer {
       return;
     }
 
+    // 导出 NTQQ 内核一手系统表情定义（兼容 QFace _index.v2.json 的 emojis 结构）
+    if ((req.method === "GET" || req.method === "POST") && urlPath === "/api/emojis/system") {
+      if (!this.bridge || typeof this.bridge.exportSystemEmojis !== "function") {
+        sendJson(res, 503, { ok: false, message: "Bridge 实例尚未就绪" });
+        return;
+      }
+      try {
+        const qs = new URL(req.url || "/", "http://localhost").searchParams;
+        const body = req.method === "POST" ? await readJsonBody(req) : {};
+        const options = {
+          refresh: body.refresh ?? qs.get("refresh") ?? false,
+          min_max_id: body.min_max_id ?? qs.get("min_max_id") ?? undefined,
+          batch_size: body.batch_size ?? qs.get("batch_size") ?? undefined,
+          pause_ms: body.pause_ms ?? qs.get("pause_ms") ?? undefined,
+        };
+        const data = await this.bridge.exportSystemEmojis(options);
+        sendJson(res, 200, data);
+      } catch (err) {
+        const status = err && err.code === "SERVICE_UNAVAILABLE" ? 503 : 500;
+        sendJson(res, status, { ok: false, message: (err && err.message) || "导出系统表情失败" });
+      }
+      return;
+    }
+
     sendJson(res, 404, { ok: false, message: "未知接口" });
   }
 
