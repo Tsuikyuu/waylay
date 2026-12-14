@@ -808,10 +808,17 @@ handlers.get_forwarded_messages = async (params, bridge, eventTranslator) => {
         node.peerName,
       ]) || (senderUinNum > 0 ? toIdKey(senderUinNum) : "");
 
+    const isMaskedPlaceholderUin = senderUinNum === 1094950020 || senderUinNum === 80000000;
     const customAvatar = typeof node.avatarUrl === "string" ? node.avatarUrl.trim() : "";
+    const multiTransAvatar =
+      node.multiTransInfo && typeof node.multiTransInfo.fromFaceUrl === "string"
+        ? node.multiTransInfo.fromFaceUrl.trim()
+        : "";
     const avatarUrl =
       customAvatar ||
-      (senderUinNum > 0 ? `https://q.qlogo.cn/headimg_dl?dst_uin=${senderUinNum}&spec=640` : "");
+      (!isMaskedPlaceholderUin && senderUinNum > 0
+        ? `https://q.qlogo.cn/headimg_dl?dst_uin=${senderUinNum}&spec=640`
+        : multiTransAvatar);
 
     const rawTime = toIdNum(node.msgTime);
     const time = rawTime >= 0 ? rawTime : 0;

@@ -7,8 +7,12 @@ const { WebSocketServer, WebSocket } = require("ws");
 const { handlers } = require("./actions");
 const { MilkyEventTranslator } = require("./events");
 const { toIdNum, toIdKey, ensureStr, getMediaDownload } = require("./id");
+const { NtV2RkeyManager, parseNtV2DownloadUrl, buildNtV2UrlWithParams } = require("./ntv2-rkey");
 const { logStructured } = require("../logger");
 const { formatMilkyEventLog, formatMilkyApiLog } = require("../log-format");
+
+const FORWARDED_INLINE_SPEC_THRESHOLD = 6 * 1024 * 1024; // 原图超过 6 MiB 时优先拉取 spec=720 高清预览，避免触发下游 8 MiB 单图上限
+const FORWARDED_CONTENT_LEN_ABORT_BYTES = 7 * 1024 * 1024;
 
 // 根据图片文件头魔数识别 MIME 类型
 function detectMediaMime(buf) {
@@ -52,6 +56,17 @@ class MilkyAdapter {
     this.eventSubscribers = new Set();
     this._pendingDownloads = new Map();
     this._pendingOriginDownloads = new Map();
+    this._ntv2Hosts = new Set(
+      Array.isArray(config && config.ntv2Hosts) && config.ntv2Hosts.length > 0
+        ? config.ntv2Hosts
+        : ["multimedia.nt.qq.com.cn"]
+    );
+    this.rkeyManager = new NtV2RkeyManager({
+      rkeyScanner: config && typeof config.rkeyScanner === "function" ? config.rkeyScanner : undefined,
+      mapsPath: config && config.rkeyMapsPath ? config.rkeyMapsPath : undefined,
+      memPath: config && config.rkeyMemPath ? config.rkeyMemPath : undefined,
+      onRefreshNeeded: () => this._nudgeKernelRkeyRefresh(),
+    });
     this.stats = { eventsTotal: 0, apiCallsTotal: 0 };
     this._memberPreloaded = false;
     const rawPingMs = Number(config.wsPingInterval);
@@ -318,14 +333,33 @@ class MilkyAdapter {
     }
 
     const hasOriginFallback = typeof entry.originUrl === "string" && /^https?:\/\//i.test(entry.originUrl);
-    let kernelError = null;
+    const hasKernelSession = Boolean(
+      this.bridge && this.bridge.session && typeof this.bridge.session.getMsgService === "function"
+    );
+    const configuredKernelTimeout = Number(this.config && this.config.mediaKernelTimeoutMs);
+    const kernelTimeoutMs =
+      Number.isFinite(configuredKernelTimeout) && configuredKernelTimeout > 0
+        ? configuredKernelTimeout
+        : (entry.isForwarded ? 2500 : (hasOriginFallback ? 4000 : 15000));
 
-    if (this.bridge && this.bridge.session && typeof this.bridge.session.getMsgService === "function") {
-      const configuredKernelTimeout = Number(this.config && this.config.mediaKernelTimeoutMs);
-      const kernelTimeoutMs =
-        Number.isFinite(configuredKernelTimeout) && configuredKernelTimeout > 0
-          ? configuredKernelTimeout
-          : (entry.isForwarded || hasOriginFallback ? 4000 : 15000);
+    // 合并转发子节点不在本地会话 SQLite 表中，downloadRichMedia 会空等超时；优先通过带 rkey 的 CDN 直链快速拉取
+    if (entry.isForwarded && hasOriginFallback) {
+      let originError = null;
+      try {
+        return await this._downloadViaOriginUrl(entry);
+      } catch (e) {
+        originError = e;
+      }
+      if (hasKernelSession) {
+        try {
+          return await this._downloadViaKernel(entry, kernelTimeoutMs);
+        } catch {}
+      }
+      throw originError || new Error("Forwarded media download failed");
+    }
+
+    let kernelError = null;
+    if (hasKernelSession) {
       try {
         return await this._downloadViaKernel(entry, kernelTimeoutMs);
       } catch (e) {
@@ -340,6 +374,62 @@ class MilkyAdapter {
     }
 
     throw kernelError || new Error("Rich media download failed");
+  }
+
+  async _nudgeKernelRkeyRefresh() {
+    if (!this.bridge || !this.bridge.session) return;
+    try {
+      const rmedia =
+        typeof this.bridge.session.getRichMediaService === "function"
+          ? this.bridge.session.getRichMediaService()
+          : null;
+      if (rmedia && typeof rmedia.downloadFileByUrlList === "function") {
+        await rmedia.downloadFileByUrlList(1, [
+          "https://multimedia.nt.qq.com.cn/download?appid=1407&fileid=probe&spec=0",
+        ]);
+      }
+      await new Promise((r) => setTimeout(r, 400));
+    } catch {}
+  }
+
+  async _fetchSingleOriginBytes(urlStr, timeoutMs, maxBytesAbort = 0) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error("Origin media fetch timed out")), timeoutMs);
+    try {
+      const resp = await fetch(urlStr, { signal: controller.signal });
+      if (!resp.ok) {
+        const err = new Error(`Origin media HTTP ${resp.status}`);
+        err.httpStatus = resp.status;
+        try {
+          if (resp.body) await resp.body.cancel();
+        } catch {}
+        throw err;
+      }
+      const contentLen = Number(resp.headers.get("content-length") || 0);
+      if (maxBytesAbort > 0 && Number.isFinite(contentLen) && contentLen > maxBytesAbort) {
+        try {
+          if (resp.body) await resp.body.cancel();
+        } catch {}
+        const err = new Error(`Origin media exceeds inline threshold (${contentLen} bytes)`);
+        err.code = "ORIGIN_TOO_LARGE";
+        throw err;
+      }
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.length === 0) {
+        throw new Error("Origin media response is empty");
+      }
+      return buf;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async _persistMediaCache(filePath, buf) {
+    if (!filePath || !buf || buf.length === 0) return;
+    try {
+      await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+      await fs.promises.writeFile(filePath, buf);
+    } catch {}
   }
 
   async _downloadViaKernel(entry, timeoutMs) {
@@ -406,23 +496,88 @@ class MilkyAdapter {
       Number.isFinite(configuredOriginTimeout) && configuredOriginTimeout > 0 ? configuredOriginTimeout : 5000;
 
     const task = (async () => {
-      const resp = await fetch(entry.originUrl, {
-        signal: AbortSignal.timeout(originTimeoutMs),
-      });
-      if (!resp.ok) {
-        throw new Error(`Origin media HTTP ${resp.status}`);
+      const ntv2 = parseNtV2DownloadUrl(entry.originUrl, this._ntv2Hosts);
+      if (!ntv2) {
+        const buf = await this._fetchSingleOriginBytes(entry.originUrl, originTimeoutMs, 0);
+        await this._persistMediaCache(entry.filePath, buf);
+        return buf;
       }
-      const buf = Buffer.from(await resp.arrayBuffer());
-      if (buf.length === 0) {
-        throw new Error("Origin media response is empty");
-      }
-      if (entry.filePath) {
+
+      const preferThumb720 =
+        Boolean(entry.isForwarded) &&
+        toIdNum(entry.fileSize) > FORWARDED_INLINE_SPEC_THRESHOLD &&
+        ntv2.spec === "0";
+      const specs = preferThumb720 ? ["720", "0"] : [ntv2.spec];
+
+      // 若 URL 本身已携带非空 rkey，先直接尝试一次
+      if (ntv2.rkey) {
         try {
-          await fs.promises.mkdir(path.dirname(entry.filePath), { recursive: true });
-          await fs.promises.writeFile(entry.filePath, buf);
-        } catch {}
+          const directUrl = buildNtV2UrlWithParams(entry.originUrl, { rkey: ntv2.rkey, spec: specs[0] });
+          const abortCap = entry.isForwarded && specs[0] === "0" ? FORWARDED_CONTENT_LEN_ABORT_BYTES : 0;
+          const buf = await this._fetchSingleOriginBytes(directUrl, originTimeoutMs, abortCap);
+          await this._persistMediaCache(entry.filePath, buf);
+          return buf;
+        } catch (e) {
+          if (e && e.code === "ORIGIN_TOO_LARGE") {
+            const thumbUrl = buildNtV2UrlWithParams(entry.originUrl, { rkey: ntv2.rkey, spec: "720" });
+            const buf = await this._fetchSingleOriginBytes(thumbUrl, originTimeoutMs, 0);
+            await this._persistMediaCache(entry.filePath, buf);
+            return buf;
+          }
+          if (!e || (e.httpStatus !== 400 && e.httpStatus !== 403)) {
+            throw e;
+          }
+        }
       }
-      return buf;
+
+      let lastErr = null;
+      for (let pass = 0; pass < 2; pass++) {
+        const candidates = await this.rkeyManager.getCandidateRkeys(ntv2.appid, {
+          forceRefresh: pass === 1,
+        });
+        if (candidates.length === 0) continue;
+
+        for (let c = 0; c < candidates.length; c++) {
+          const rkey = candidates[c];
+          for (let s = 0; s < specs.length; s++) {
+            const spec = specs[s];
+            const candidateUrl = buildNtV2UrlWithParams(entry.originUrl, { rkey, spec });
+            const abortCap = entry.isForwarded && spec === "0" ? FORWARDED_CONTENT_LEN_ABORT_BYTES : 0;
+            try {
+              const buf = await this._fetchSingleOriginBytes(candidateUrl, originTimeoutMs, abortCap);
+              this.rkeyManager.recordWorkingRkey(ntv2.appid, rkey);
+              await this._persistMediaCache(entry.filePath, buf);
+              return buf;
+            } catch (e) {
+              lastErr = e;
+              if (e && e.code === "ORIGIN_TOO_LARGE" && spec === "0") {
+                try {
+                  const thumbUrl = buildNtV2UrlWithParams(entry.originUrl, { rkey, spec: "720" });
+                  const buf = await this._fetchSingleOriginBytes(thumbUrl, originTimeoutMs, 0);
+                  this.rkeyManager.recordWorkingRkey(ntv2.appid, rkey);
+                  await this._persistMediaCache(entry.filePath, buf);
+                  return buf;
+                } catch (thumbErr) {
+                  lastErr = thumbErr;
+                }
+              }
+              if (e && (e.httpStatus === 400 || e.httpStatus === 403)) {
+                this.rkeyManager.markInvalidRkey(ntv2.appid, rkey);
+                break;
+              }
+            }
+          }
+        }
+      }
+
+      if (lastErr) {
+        throw lastErr;
+      }
+
+      // 无可用 rkey 候选时（如非 Linux 环境且未配置 scanner），尝试原样请求以保留标准错误码
+      const fallbackBuf = await this._fetchSingleOriginBytes(entry.originUrl, originTimeoutMs, 0);
+      await this._persistMediaCache(entry.filePath, fallbackBuf);
+      return fallbackBuf;
     })();
 
     this._pendingOriginDownloads.set(entry.key, task);

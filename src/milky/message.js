@@ -442,6 +442,7 @@ function convertElementToMilky(el, msg, uinByUidResolver, mediaUrlBuilder, optio
         elementId,
         filePath: fallbackPath,
         originUrl,
+        fileSize: toIdNum(pe.fileSize),
         isForwarded,
       });
       if (token) {

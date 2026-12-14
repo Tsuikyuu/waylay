@@ -16,6 +16,12 @@ const {
   getMediaDownload,
 } = require("../src/milky/id");
 const { resolveOriginImageUrl } = require("../src/milky/message");
+const {
+  NtV2RkeyManager,
+  classifyRkeyToken,
+  parseScannableHeapRegions,
+  scanProcessMemoryForRkeys,
+} = require("../src/milky/ntv2-rkey");
 const { handlers } = require("../src/milky/actions");
 const { MilkyEventTranslator } = require("../src/milky/events");
 
@@ -812,6 +818,337 @@ test("resolveOriginImageUrl 区分 NTv2 /download 域名，且 /media/:token 在
   } finally {
     await adapter.stop();
     await new Promise((resolve) => originServer.close(resolve));
+    try {
+      fs.rmSync(tempMediaDir, { recursive: true, force: true });
+    } catch {}
+  }
+});
+
+function makeSyntheticRkey(kindByte, seedChar) {
+  const payload = Buffer.alloc(52);
+  payload[0] = 0x08;
+  payload[1] = kindByte;
+  payload[2] = 0x12;
+  payload[3] = 0x30;
+  payload.fill(seedChar.charCodeAt(0), 4);
+  return payload.toString("base64url");
+}
+
+test("scanProcessMemoryForRkeys 仅扫描匿名 rw-p 堆段并正确分类群聊/私聊 NTv2 RKey", async () => {
+  const groupRkey = makeSyntheticRkey(1, "G"); // CAES... (appid=1407)
+  const c2cRkey = makeSyntheticRkey(3, "C"); // CAMS... (appid=1406)
+  const ignoredFileRkey = makeSyntheticRkey(1, "F");
+  assert.equal(classifyRkeyToken(groupRkey), 1);
+  assert.equal(classifyRkeyToken(c2cRkey), 3);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "waylay-rkey-mem-"));
+  const memPath = path.join(tmpDir, "mock.mem");
+  const mapsPath = path.join(tmpDir, "mock.maps");
+
+  try {
+    // 构造 3 段模拟虚拟内存：[0..512) 匿名堆、[512..1024) 文件映射段（应跳过）、[1024..1536) [anon:ntqq]
+    const memBuf = Buffer.alloc(1536, 0x20);
+    Buffer.from(`noise&rkey=${groupRkey}\0`, "latin1").copy(memBuf, 64);
+    Buffer.from(`file&rkey=${ignoredFileRkey}\0`, "latin1").copy(memBuf, 600);
+    Buffer.from(`anon&rkey=${c2cRkey}\0`, "latin1").copy(memBuf, 1100);
+    fs.writeFileSync(memPath, memBuf);
+
+    const mapsText = [
+      "00000000-00000200 rw-p 00000000 00:00 0                          [heap]",
+      "00000200-00000400 rw-p 00000000 08:01 12345                      /opt/QQ/resources/app/wrapper.node",
+      "00000400-00000600 rw-p 00000000 00:00 0                          [anon:nt_rkey]",
+      "00000600-00000800 r-xp 00000000 00:00 0",
+      "00000800-00000a00 rw-p 00000000 00:00 0                          [stack]",
+    ].join("\n");
+    fs.writeFileSync(mapsPath, mapsText, "utf8");
+
+    const regions = parseScannableHeapRegions(mapsText);
+    assert.deepEqual(regions, [
+      { start: 0, size: 512 },
+      { start: 1024, size: 512 },
+    ]);
+
+    const rkeys = await scanProcessMemoryForRkeys({ mapsPath, memPath });
+    assert.deepEqual(rkeys, [groupRkey, c2cRkey]);
+
+    const mgr = new NtV2RkeyManager({ mapsPath, memPath });
+    const cand1407 = await mgr.getCandidateRkeys("1407");
+    assert.equal(cand1407[0], groupRkey);
+    const cand1406 = await mgr.getCandidateRkeys("1406");
+    assert.equal(cand1406[0], c2cRkey);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("合并转发 NTv2 无 rkey 图片直连补齐 rkey、超大图自动降级 spec=720、过期自动刷新，并处理 1094950020 掩码头像", async () => {
+  clearForwardRefCache();
+
+  const samplePng = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  ]);
+  const sampleJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+
+  let activeGroupRkey = makeSyntheticRkey(1, "A");
+  const rotatedGroupRkey = makeSyntheticRkey(1, "B");
+  const audioCamsRkey = makeSyntheticRkey(3, "X"); // 非图片 CAMS 令牌，1406 请求会返回 400
+  const validC2cRkey = makeSyntheticRkey(3, "P"); // 真正的 1406 私聊图片令牌
+
+  let currentScannerKeys = [audioCamsRkey, validC2cRkey, activeGroupRkey];
+  let refreshNudges = 0;
+  const cdnRequests = [];
+
+  const cdnServer = http.createServer((req, res) => {
+    const u = new URL(req.url, "http://127.0.0.1");
+    const appid = u.searchParams.get("appid");
+    const fileid = u.searchParams.get("fileid");
+    const spec = u.searchParams.get("spec");
+    const rkey = u.searchParams.get("rkey");
+    cdnRequests.push({ appid, fileid, spec, rkey });
+
+    if (!rkey) {
+      res.writeHead(400, { "Content-Type": "application/json" });
+      res.end('{"retcode":-5503010,"msg":"missing rkey"}');
+      return;
+    }
+
+    if (appid === "1407") {
+      if (rkey !== activeGroupRkey) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end('{"retcode":-5503011,"msg":"invalid or expired group rkey"}');
+        return;
+      }
+      // 模拟未知 fileSize 但实际响应头 Content-Length=18MB 的原图，验证自动切换 spec=720
+      if (fileid === "fid_unknown_huge" && spec === "0") {
+        res.writeHead(200, { "Content-Type": "image/png", "Content-Length": "18780792" });
+        res.end(samplePng);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "image/png", "Content-Length": samplePng.length });
+      res.end(samplePng);
+      return;
+    }
+
+    if (appid === "1406") {
+      if (rkey !== validC2cRkey) {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end('{"retcode":-5503012,"msg":"wrong c2c rkey"}');
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "image/jpeg", "Content-Length": sampleJpg.length });
+      res.end(sampleJpg);
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => cdnServer.listen(0, "127.0.0.1", resolve));
+  const cdnPort = cdnServer.address().port;
+
+  const probe = http.createServer();
+  await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
+  const milkyPort = probe.address().port;
+  await new Promise((resolve) => probe.close(resolve));
+
+  const tempMediaDir = fs.mkdtempSync(path.join(os.tmpdir(), "waylay-ntv2-fwd-"));
+  let downloadRichMediaCalls = 0;
+
+  const bridge = {
+    selfInfo: { uin: "487657862", uid: "u_bot", nickName: "小追求" },
+    session: {
+      getRichMediaService() {
+        return {
+          async downloadFileByUrlList() {
+            refreshNudges++;
+            // 模拟内核刷新后 rkey_mgr 写入了新的群聊 RKey
+            currentScannerKeys = [audioCamsRkey, validC2cRkey, rotatedGroupRkey];
+            return { result: 0, return_list: ["1"] };
+          },
+        };
+      },
+      getMsgService() {
+        return {
+          downloadRichMedia() {
+            // 故意挂起不回调：验证合并转发图片走 origin-first 快速路径，绝不空等 4s！
+            downloadRichMediaCalls++;
+          },
+          async getMultiMsg() {
+            return {
+              result: 0,
+              msgList: [
+                // 1) 18.78MB 群转发大图（无 &rkey=，且 senderUin=1094950020 携带 multiTransInfo.fromFaceUrl）
+                {
+                  msgId: "7719164285273006211",
+                  msgSeq: "2626649",
+                  msgType: 2,
+                  chatType: 2,
+                  peerUid: "284840486",
+                  senderUin: "1094950020",
+                  sendNickName: "白珀",
+                  msgTime: "1797252742",
+                  multiTransInfo: {
+                    fromFaceUrl: "http://qh.qlogo.cn/g?b=oidb&ek=REAL_MASKED_AVATAR&s=0",
+                  },
+                  elements: [
+                    {
+                      elementType: 2,
+                      elementId: "7719164285273006209",
+                      picElement: {
+                        md5HexStr: "2c5f3907f5bb8344a5411447f3681621",
+                        fileSize: "18780792",
+                        picWidth: 2688,
+                        picHeight: 4992,
+                        sourcePath: path.join(tempMediaDir, "not_on_disk_1.png"),
+                        originImageUrl: `http://127.0.0.1:${cdnPort}/download?appid=1407&fileid=fid_18mb&spec=0`,
+                      },
+                    },
+                  ],
+                },
+                // 2) fileSize="0" 但服务端 Content-Length 达 18MB 的群转发图片
+                {
+                  msgId: "7719164285273006223",
+                  msgSeq: "69063",
+                  msgType: 2,
+                  chatType: 2,
+                  peerUid: "284840486",
+                  senderUin: "1094950020",
+                  sendNickName: "白珀",
+                  msgTime: "1797252460",
+                  elements: [
+                    {
+                      elementType: 2,
+                      elementId: "7719164285273006221",
+                      picElement: {
+                        md5HexStr: "3e973c14c4d5f046af798f15ceea870b",
+                        fileSize: "0",
+                        picWidth: 2560,
+                        picHeight: 1440,
+                        sourcePath: path.join(tempMediaDir, "not_on_disk_2.png"),
+                        originImageUrl: `http://127.0.0.1:${cdnPort}/download?appid=1407&fileid=fid_unknown_huge&spec=0`,
+                      },
+                    },
+                  ],
+                },
+                // 3) appid=1406 私聊转发图片（需跳过非图片 CAMS rkey 命中 validC2cRkey）
+                {
+                  msgId: "7717606252070115190",
+                  msgSeq: "69064",
+                  msgType: 2,
+                  chatType: 2,
+                  peerUid: "284840486",
+                  senderUin: "10001",
+                  sendNickName: "Alice",
+                  msgTime: "1797252474",
+                  elements: [
+                    {
+                      elementType: 2,
+                      elementId: "7717606252070115189",
+                      picElement: {
+                        md5HexStr: "59b85068484253151825bdc1fa41d7c3",
+                        fileSize: "452144",
+                        picWidth: 1080,
+                        picHeight: 720,
+                        sourcePath: path.join(tempMediaDir, "not_on_disk_3.jpg"),
+                        originImageUrl: `http://127.0.0.1:${cdnPort}/download?appid=1406&fileid=fid_c2c&spec=0`,
+                      },
+                    },
+                  ],
+                },
+                // 4) 普通大小群转发图片（测试 RKey 过期轮换后自动触发内核刷新并重扫成功）
+                {
+                  msgId: "7719164285273006238",
+                  msgSeq: "69067",
+                  msgType: 2,
+                  chatType: 2,
+                  peerUid: "284840486",
+                  senderUin: "10001",
+                  sendNickName: "Alice",
+                  msgTime: "1797252491",
+                  elements: [
+                    {
+                      elementType: 2,
+                      elementId: "7719164285273006237",
+                      picElement: {
+                        md5HexStr: "d4b75ade63651ae7cef76804101dbfed",
+                        fileSize: "112575",
+                        picWidth: 781,
+                        picHeight: 437,
+                        sourcePath: path.join(tempMediaDir, "not_on_disk_4.png"),
+                        originImageUrl: `http://127.0.0.1:${cdnPort}/download?appid=1407&fileid=fid_small&spec=0`,
+                      },
+                    },
+                  ],
+                },
+              ],
+            };
+          },
+        };
+      },
+    },
+  };
+
+  const adapter = new MilkyAdapter(
+    {
+      host: "127.0.0.1",
+      port: milkyPort,
+      ntv2Hosts: ["127.0.0.1"],
+      rkeyScanner: async () => currentScannerKeys,
+      mediaKernelTimeoutMs: 3000,
+    },
+    bridge
+  );
+  await adapter.start();
+
+  try {
+    const fwdId = encodeForwardId({
+      chatType: 2,
+      peerUid: "721800134",
+      rootMsgId: "7719164285273006197",
+      parentMsgId: "7719164285273006197",
+    });
+
+    const { messages } = await handlers.get_forwarded_messages({ forward_id: fwdId }, bridge, adapter.eventTranslator);
+    assert.equal(messages.length, 4);
+
+    // 校验 1094950020 掩码发送者使用 multiTransInfo.fromFaceUrl（无数据时为空串），而非伪造 dst_uin=1094950020
+    assert.equal(messages[0].avatar_url, "http://qh.qlogo.cn/g?b=oidb&ek=REAL_MASKED_AVATAR&s=0");
+    assert.equal(messages[1].avatar_url, "");
+    assert.equal(messages[2].avatar_url, "https://q.qlogo.cn/headimg_dl?dst_uin=10001&spec=640");
+
+    // 1) 18.78MB 大图：直接走 spec=720 + activeGroupRkey，不调用挂起的 downloadRichMedia
+    const startedAt = Date.now();
+    const r1 = await fetch(messages[0].segments[0].data.temp_url);
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get("content-type"), "image/png");
+    assert.deepEqual(Buffer.from(await r1.arrayBuffer()), samplePng);
+    assert.equal(downloadRichMediaCalls, 0);
+    assert.ok(Date.now() - startedAt < 1500, "origin-first 快速路径不应等待内核下载超时");
+    assert.equal(cdnRequests[0].spec, "720");
+    assert.equal(cdnRequests[0].rkey, activeGroupRkey);
+
+    // 2) fileSize="0" 但 Content-Length=18MB：探测到超限后立即中断 spec=0 并自动切换 spec=720
+    const r2 = await fetch(messages[1].segments[0].data.temp_url);
+    assert.equal(r2.status, 200);
+    assert.deepEqual(Buffer.from(await r2.arrayBuffer()), samplePng);
+    assert.ok(cdnRequests.some((q) => q.fileid === "fid_unknown_huge" && q.spec === "720"));
+
+    // 3) appid=1406 私聊转发图：自动跳过返回 400 的音频 CAMS key，命中 validC2cRkey
+    const r3 = await fetch(messages[2].segments[0].data.temp_url);
+    assert.equal(r3.status, 200);
+    assert.equal(r3.headers.get("content-type"), "image/jpeg");
+    assert.deepEqual(Buffer.from(await r3.arrayBuffer()), sampleJpg);
+
+    // 4) 模拟服务端群聊 RKey 过期轮换：已缓存的 activeGroupRkey 返回 400 -> 自动触发内核刷新 + 重扫并用 rotatedGroupRkey 成功拉取
+    activeGroupRkey = rotatedGroupRkey;
+    const r4 = await fetch(messages[3].segments[0].data.temp_url);
+    assert.equal(r4.status, 200);
+    assert.deepEqual(Buffer.from(await r4.arrayBuffer()), samplePng);
+    assert.ok(refreshNudges >= 1);
+  } finally {
+    await adapter.stop();
+    await new Promise((resolve) => cdnServer.close(resolve));
     try {
       fs.rmSync(tempMediaDir, { recursive: true, force: true });
     } catch {}

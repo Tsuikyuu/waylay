@@ -80,6 +80,7 @@ function registerMediaDownload(meta) {
   const filePath = ensureStr(meta && meta.filePath, "");
   const originUrl = ensureStr(meta && meta.originUrl, "").trim();
   const isForwarded = Boolean(meta && meta.isForwarded);
+  const fileSize = toIdNum(meta && meta.fileSize);
   if (!msgId || msgId === "0" || !elementId || elementId === "0" || !peerUid || peerUid === "0" || chatType <= 0) {
     return "";
   }
@@ -92,6 +93,7 @@ function registerMediaDownload(meta) {
       ...prev,
       ...(filePath ? { filePath } : {}),
       ...(originUrl ? { originUrl } : {}),
+      ...(fileSize > 0 ? { fileSize } : {}),
       isForwarded: Boolean(prev.isForwarded || isForwarded),
     });
     return existing;
@@ -106,6 +108,7 @@ function registerMediaDownload(meta) {
     elementId,
     filePath,
     originUrl,
+    fileSize,
     isForwarded,
   });
   mediaKeyToToken.set(compositeKey, token);
