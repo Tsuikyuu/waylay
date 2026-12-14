@@ -5,11 +5,30 @@ const path = require("path");
 const crypto = require("crypto");
 const { exec } = require("child_process");
 const { promisify } = require("util");
-const { toIdNum, toIdKey, ensureStr, recordResourceUrl, registerMediaDownload } = require("./id");
+const {
+  toIdNum,
+  toIdKey,
+  ensureStr,
+  recordResourceUrl,
+  registerMediaDownload,
+  encodeForwardId,
+} = require("./id");
 
 const execAsync = promisify(exec);
 const IMAGE_HTTP_HOST = "https://gchat.qpic.cn";
+const NTV2_IMAGE_HTTP_HOST = "https://multimedia.nt.qq.com.cn";
 const TEMP_DIR = "/tmp/waylay-media";
+
+function resolveOriginImageUrl(pe) {
+  if (!pe || typeof pe !== "object") return "";
+  const raw = ensureStr(pe.originImageUrl || pe.url, "").trim();
+  if (!raw) return "";
+  if (/^https?:\/\//i.test(raw)) return raw;
+  if (raw.startsWith("/download")) {
+    return NTV2_IMAGE_HTTP_HOST + raw;
+  }
+  return IMAGE_HTTP_HOST + (raw.startsWith("/") ? raw : `/${raw}`);
+}
 
 // 确保临时目录存在
 try { fs.mkdirSync(TEMP_DIR, { recursive: true }); } catch {}
@@ -123,14 +142,238 @@ function getImageDimensions(buf) {
   return { width: 0, height: 0 };
 }
 
+// ---- 合并转发外层 XML / Ark 元数据解析 ----
+
+function unescapeXml(str) {
+  if (typeof str !== "string" || !str) return "";
+  return str.replace(
+    /<!\[CDATA\[([\s\S]*?)\]\]>|&(#x[0-9a-fA-F]+|#X[0-9a-fA-F]+|#\d+|lt|gt|quot|apos|amp);/g,
+    (match, cdata, entity) => {
+      if (cdata !== undefined) return cdata;
+      switch (entity) {
+        case "lt":
+          return "<";
+        case "gt":
+          return ">";
+        case "quot":
+          return '"';
+        case "apos":
+          return "'";
+        case "amp":
+          return "&";
+        default: {
+          const code =
+            entity.startsWith("#x") || entity.startsWith("#X")
+              ? parseInt(entity.slice(2), 16)
+              : parseInt(entity.slice(1), 10);
+          if (!Number.isFinite(code) || code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) {
+            return match;
+          }
+          return String.fromCodePoint(code);
+        }
+      }
+    }
+  );
+}
+
+function parseMultiForwardXml(xmlContent) {
+  if (typeof xmlContent !== "string" || !xmlContent) {
+    return { title: "", preview: [], summary: "" };
+  }
+  const titles = [];
+  const titleRe = /<title(?=\s|\/|>)(?:[^>"'/]|"[^"]*"|'[^']*')*(?:\/>|>([\s\S]*?)<\/title>)/gi;
+  let m;
+  while ((m = titleRe.exec(xmlContent)) !== null) {
+    const text = m[1] !== undefined ? unescapeXml(m[1]).trim() : "";
+    titles.push(text);
+  }
+  const summaryMatch = /<summary(?=\s|\/|>)(?:[^>"'/]|"[^"]*"|'[^']*')*(?:\/>|>([\s\S]*?)<\/summary>)/i.exec(
+    xmlContent
+  );
+  const summary = summaryMatch && summaryMatch[1] !== undefined ? unescapeXml(summaryMatch[1]).trim() : "";
+
+  const title = titles.length > 0 ? titles[0] : "";
+  const preview = titles.length > 1 ? titles.slice(1).filter((line) => line !== "") : [];
+  return { title, preview, summary };
+}
+
+function parseMultiMsgArk(data) {
+  const detail =
+    data &&
+    typeof data === "object" &&
+    data.meta &&
+    typeof data.meta === "object" &&
+    data.meta.detail &&
+    typeof data.meta.detail === "object"
+      ? data.meta.detail
+      : {};
+  const title = typeof detail.source === "string" ? detail.source.trim() : "";
+  const preview = Array.isArray(detail.news)
+    ? detail.news
+        .map((item) => (item && typeof item.text === "string" ? item.text.trim() : ""))
+        .filter((line) => line !== "")
+    : [];
+  const summary = typeof detail.summary === "string" ? detail.summary.trim() : "";
+  return { title, preview, summary };
+}
+
+function resolveElementForwardId(msg, options) {
+  const ctx = options && options.forwardContext;
+  const chatType = toIdNum(ctx ? ctx.chatType : msg && msg.chatType);
+  const rawPeerUid = ctx
+    ? ensureStr(ctx.peerUid, "")
+    : (ensureStr(msg && msg.peerUid, "") || toIdKey(msg && msg.peerUin));
+  const peerUid = rawPeerUid !== "0" ? rawPeerUid : "";
+  const currentMsgId = ensureStr(msg && msg.msgId, "");
+  const validCurrentId = currentMsgId !== "0" ? currentMsgId : "";
+  const rootMsgId = ensureStr(ctx && ctx.rootMsgId, "") || validCurrentId;
+  const parentMsgId = ensureStr(options && options.parentMsgId, "") || validCurrentId || rootMsgId;
+
+  const encoded = encodeForwardId({
+    chatType,
+    peerUid,
+    rootMsgId,
+    parentMsgId,
+  });
+  if (encoded) return encoded;
+  return ensureStr(parentMsgId || rootMsgId, "0") || "0";
+}
+
+function firstNonEmptyText(candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const v = candidates[i];
+    if (typeof v === "string" && v.trim() !== "") return v.trim();
+  }
+  return "";
+}
+
+function convertReplyElementToMilky(re, msg, uinByUidResolver, mediaUrlBuilder, options) {
+  let matchedRec = null;
+  if (!options?.inReplyRecord && msg && Array.isArray(msg.records) && msg.records.length > 0) {
+    const sourceRecId = ensureStr(re.sourceMsgIdInRecords, "");
+    const directRefId = ensureStr(re.replayMsgId || re.replyMsgId, "");
+    const replyNtSeq = ensureStr(re.replayMsgSeq || re.replyMsgSeq, "");
+    for (let i = 0; i < msg.records.length; i++) {
+      const rec = msg.records[i];
+      if (!rec || typeof rec !== "object") continue;
+      const recId = ensureStr(rec.msgId, "");
+      const recSeq = ensureStr(rec.msgSeq, "");
+      if (
+        (sourceRecId && sourceRecId !== "0" && recId === sourceRecId) ||
+        (directRefId && directRefId !== "0" && recId === directRefId) ||
+        (replyNtSeq && replyNtSeq !== "0" && recSeq === replyNtSeq)
+      ) {
+        matchedRec = rec;
+        break;
+      }
+    }
+  }
+
+  let senderId = toIdNum(re.senderUin || re.senderUinStr);
+  if (senderId <= 0 && re.senderUid && typeof uinByUidResolver === "function") {
+    senderId = toIdNum(uinByUidResolver(re.senderUid));
+  }
+  if (senderId <= 0 && matchedRec) {
+    senderId = toIdNum(matchedRec.senderUin);
+    if (senderId <= 0 && matchedRec.senderUid && typeof uinByUidResolver === "function") {
+      senderId = toIdNum(uinByUidResolver(matchedRec.senderUid));
+    }
+  }
+
+  const senderName = firstNonEmptyText([
+    re.userNickName,
+    re.senderNick,
+    re.sendNickName,
+    re.senderName,
+    matchedRec && matchedRec.sendMemberName,
+    matchedRec && matchedRec.senderMemberName,
+    matchedRec && matchedRec.sendNickName,
+  ]);
+
+  const replyTime = toIdNum(re.replyMsgTime) || (matchedRec ? toIdNum(matchedRec.msgTime) : 0);
+
+  const recChatType = toIdNum(matchedRec && matchedRec.chatType) > 0
+    ? toIdNum(matchedRec.chatType)
+    : toIdNum((options && options.forwardContext && options.forwardContext.chatType) || (msg && msg.chatType));
+  const rawRecPeerUid = ensureStr(matchedRec && matchedRec.peerUid, "");
+  const recPeerUid =
+    rawRecPeerUid && rawRecPeerUid !== "0"
+      ? rawRecPeerUid
+      : (
+          ensureStr(options && options.forwardContext && options.forwardContext.peerUid, "") ||
+          ensureStr(msg && msg.peerUid, "") ||
+          toIdKey((matchedRec && matchedRec.peerUin) || (msg && msg.peerUin))
+        );
+  const recMsgId = ensureStr(matchedRec && matchedRec.msgId, "");
+
+  let replySegments = [];
+  if (matchedRec && Array.isArray(matchedRec.elements) && matchedRec.elements.length > 0) {
+    const nonReplyElements = matchedRec.elements.filter((item) => item && !item.replyElement);
+    let recOptions;
+    if (options && options.inForwardedMsg) {
+      // 合并转发内部的引用记录仍隶属于外层合并转发包，继承顶层 peer 与 rootMsgId
+      recOptions = {
+        ...options,
+        parentMsgId: recMsgId && recMsgId !== "0" ? recMsgId : options.parentMsgId,
+        inReplyRecord: true,
+      };
+    } else {
+      // 普通会话消息中的引用副本（msg.records）本身是一条独立顶层消息，rootMsgId 与 parentMsgId 均应为被引用消息自身的 msgId
+      const recForwardContext =
+        recChatType > 0 && recPeerUid && recPeerUid !== "0" && recMsgId && recMsgId !== "0"
+          ? { chatType: recChatType, peerUid: recPeerUid, rootMsgId: recMsgId }
+          : undefined;
+      recOptions = {
+        forwardContext: recForwardContext,
+        parentMsgId: undefined,
+        inReplyRecord: true,
+        inForwardedMsg: false,
+      };
+    }
+    replySegments = ntToMilky(nonReplyElements, matchedRec, uinByUidResolver, mediaUrlBuilder, recOptions);
+  } else if (Array.isArray(re.sourceMsgTextElems) && re.sourceMsgTextElems.length > 0) {
+    for (let i = 0; i < re.sourceMsgTextElems.length; i++) {
+      const item = re.sourceMsgTextElems[i];
+      if (!item || typeof item !== "object") continue;
+      if (item.faceElem) {
+        replySegments.push({
+          type: "face",
+          data: {
+            face_id: toIdKey(item.faceElem.faceIndex || 0),
+            is_large: item.faceElem.faceType === 3,
+          },
+        });
+      } else if (typeof item.textElemContent === "string" && item.textElemContent !== "") {
+        replySegments.push({
+          type: "text",
+          data: { text: item.textElemContent },
+        });
+      }
+    }
+  } else if (typeof re.sourceMsgText === "string" && re.sourceMsgText !== "") {
+    replySegments = [{ type: "text", data: { text: re.sourceMsgText } }];
+  }
+
+  const data = {
+    message_seq: 0,
+    sender_id: senderId,
+    time: replyTime,
+    segments: replySegments,
+  };
+  if (senderName) {
+    data.sender_name = senderName;
+  }
+  return { type: "reply", data };
+}
+
 // ---- NTQQ 消息元素转换为 Milky IncomingSegment 数组 ----
 
-function ntToMilky(elements, msg, uinByUidResolver, mediaUrlBuilder) {
+function ntToMilky(elements, msg, uinByUidResolver, mediaUrlBuilder, options) {
   const segments = [];
   if (!elements || !Array.isArray(elements)) return segments;
 
   for (let i = 0; i < elements.length; i++) {
-    const seg = convertElementToMilky(elements[i], msg, uinByUidResolver, mediaUrlBuilder);
+    const seg = convertElementToMilky(elements[i], msg, uinByUidResolver, mediaUrlBuilder, options);
     if (seg) {
       if (Array.isArray(seg)) segments.push(...seg);
       else segments.push(seg);
@@ -139,13 +382,16 @@ function ntToMilky(elements, msg, uinByUidResolver, mediaUrlBuilder) {
   return segments;
 }
 
-function convertElementToMilky(el, msg, uinByUidResolver, mediaUrlBuilder) {
+function convertElementToMilky(el, msg, uinByUidResolver, mediaUrlBuilder, options) {
+  if (!el || typeof el !== "object") return null;
+
   if (el.textElement) {
     const te = el.textElement;
     if (te.atType === 1) {
       return { type: "mention_all", data: {} };
     }
     if (te.atType === 2) {
+      const mentionName = typeof te.content === "string" ? te.content.replace(/^@/, "") : "";
       let resolvedUin = "";
       if (te.atNtUid && typeof uinByUidResolver === "function") {
         resolvedUin = uinByUidResolver(te.atNtUid) || "";
@@ -153,12 +399,15 @@ function convertElementToMilky(el, msg, uinByUidResolver, mediaUrlBuilder) {
       if (!resolvedUin && te.atUid && te.atUid !== "0" && !te.atUid.startsWith("u_")) {
         resolvedUin = te.atUid;
       }
-      if (!resolvedUin && typeof te.content === "string") {
-        resolvedUin = te.content.replace(/^@/, "");
+      if (!resolvedUin && mentionName) {
+        resolvedUin = mentionName;
       }
       return {
         type: "mention",
-        data: { user_id: toIdNum(resolvedUin) },
+        data: {
+          user_id: toIdNum(resolvedUin),
+          name: mentionName,
+        },
       };
     }
     if (!te.content) return null;
@@ -166,33 +415,44 @@ function convertElementToMilky(el, msg, uinByUidResolver, mediaUrlBuilder) {
   }
 
   if (el.replyElement) {
-    // message_seq 随后由事件转换器根据历史映射回填
-    return {
-      type: "reply",
-      data: { message_seq: 0 },
-    };
+    // message_seq 随后由事件转换器或合并转发处理器根据上下文映射回填
+    return convertReplyElementToMilky(el.replyElement, msg, uinByUidResolver, mediaUrlBuilder, options);
   }
 
   if (el.picElement) {
     const pe = el.picElement;
+    const originUrl = resolveOriginImageUrl(pe);
+    const isForwarded = Boolean(options && options.inForwardedMsg);
     let tempUrl = "";
-    if (typeof mediaUrlBuilder === "function" && msg && msg.msgId && el.elementId) {
-      const fallbackPath = pe.sourcePath || path.join(TEMP_DIR, `${pe.md5HexStr || el.elementId}.img`);
+    const msgId = ensureStr(msg && msg.msgId, "");
+    const elementId = ensureStr(el.elementId, "");
+    if (
+      typeof mediaUrlBuilder === "function" &&
+      msg &&
+      msgId &&
+      msgId !== "0" &&
+      elementId &&
+      elementId !== "0"
+    ) {
+      const fallbackPath = pe.sourcePath || path.join(TEMP_DIR, `${pe.md5HexStr || elementId}.img`);
       const token = registerMediaDownload({
-        msgId: msg.msgId,
+        msgId,
         chatType: msg.chatType,
-        peerUid: msg.peerUid,
-        elementId: el.elementId,
+        peerUid: ensureStr(msg.peerUid, "") || toIdKey(msg.peerUin),
+        elementId,
         filePath: fallbackPath,
+        originUrl,
+        isForwarded,
       });
       if (token) {
         tempUrl = mediaUrlBuilder(token);
       }
     }
-    if (!tempUrl && pe.originImageUrl) {
-      tempUrl = pe.originImageUrl.startsWith("http")
-        ? pe.originImageUrl
-        : IMAGE_HTTP_HOST + pe.originImageUrl;
+    if (!tempUrl && originUrl) {
+      tempUrl = originUrl;
+    }
+    if (!tempUrl && pe.sourcePath) {
+      tempUrl = `file://${pe.sourcePath}`;
     }
     const resourceId = pe.md5HexStr || pe.fileUuid || pe.fileName || "";
     if (resourceId && tempUrl) {
@@ -259,12 +519,21 @@ function convertElementToMilky(el, msg, uinByUidResolver, mediaUrlBuilder) {
     const rawJson = el.arkElement.bytesData || "{}";
     try {
       const data = JSON.parse(rawJson);
-      if (data.app === "com.tencent.multimsg") {
-        return { type: "forward", data: { forward_id: ensureStr(msg?.msgId, "0") } };
+      if (data && data.app === "com.tencent.multimsg") {
+        const meta = parseMultiMsgArk(data);
+        return {
+          type: "forward",
+          data: {
+            forward_id: resolveElementForwardId(msg, options),
+            title: meta.title,
+            preview: meta.preview,
+            summary: meta.summary,
+          },
+        };
       }
       return {
         type: "light_app",
-        data: { app_name: data.app || "", json_payload: rawJson },
+        data: { app_name: (data && data.app) || "", json_payload: rawJson },
       };
     } catch {}
     return {
@@ -310,7 +579,16 @@ function convertElementToMilky(el, msg, uinByUidResolver, mediaUrlBuilder) {
   }
 
   if (el.multiForwardMsgElement) {
-    return { type: "forward", data: { forward_id: ensureStr(msg?.msgId, "0") } };
+    const meta = parseMultiForwardXml(el.multiForwardMsgElement.xmlContent);
+    return {
+      type: "forward",
+      data: {
+        forward_id: resolveElementForwardId(msg, options),
+        title: meta.title,
+        preview: meta.preview,
+        summary: meta.summary,
+      },
+    };
   }
 
   return null;
@@ -483,4 +761,13 @@ async function convertMilkySegment(seg, uidResolver) {
   }
 }
 
-module.exports = { ntToMilky, milkyToNt, resolveMediaFile, resolveImageFile };
+module.exports = {
+  ntToMilky,
+  milkyToNt,
+  resolveMediaFile,
+  resolveImageFile,
+  resolveOriginImageUrl,
+  unescapeXml,
+  parseMultiForwardXml,
+  parseMultiMsgArk,
+};

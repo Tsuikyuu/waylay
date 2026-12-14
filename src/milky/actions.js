@@ -2,8 +2,8 @@
 
 const fs = require("fs");
 const path = require("path");
-const { milkyToNt } = require("./message");
-const { toIdNum, toIdKey, ensureStr, getResourceUrl } = require("./id");
+const { ntToMilky, milkyToNt } = require("./message");
+const { toIdNum, toIdKey, ensureStr, getResourceUrl, resolveForwardId } = require("./id");
 const { VERSION } = require("../version");
 
 const handlers = {};
@@ -690,7 +690,232 @@ handlers.reject_group_join_request = handlers.reject_group_request;
 
 // ---- 其余标准接口占位实现 ----
 
-handlers.get_forwarded_messages = async () => ({ messages: [] });
+function firstNonEmptyStr(candidates) {
+  for (let i = 0; i < candidates.length; i++) {
+    const val = candidates[i];
+    if (typeof val === "string" && val.trim() !== "") return val.trim();
+  }
+  return "";
+}
+
+async function resolveForwardTarget(rawForwardId, bridge, eventTranslator) {
+  const direct = resolveForwardId(rawForwardId);
+  if (direct) return direct;
+
+  // 兼容旧版裸 msgId 回退：若该消息仍在当前进程的事件转换器缓存中，从缓存还原宿主会话 peer
+  if (eventTranslator && eventTranslator._msgIdToSeq instanceof Map) {
+    const seq = eventTranslator._msgIdToSeq.get(rawForwardId);
+    const cached = seq ? eventTranslator.getCachedMsg(seq) : null;
+    if (cached) {
+      const scene = cached.message_scene;
+      const peerIdStr = toIdKey(cached.peer_id);
+      if (peerIdStr) {
+        if (scene === "group") {
+          return { chatType: 2, peerUid: peerIdStr, rootMsgId: rawForwardId, parentMsgId: rawForwardId };
+        }
+        if (scene === "friend" || scene === "temp") {
+          const peerUid = await resolvePrivatePeerUid(peerIdStr, bridge, eventTranslator);
+          const chatType = scene === "temp" ? 100 : 1;
+          return { chatType, peerUid, rootMsgId: rawForwardId, parentMsgId: rawForwardId };
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+handlers.get_forwarded_messages = async (params, bridge, eventTranslator) => {
+  const rawForwardId = ensureStr(params && params.forward_id, "").trim();
+  if (!rawForwardId) {
+    throw new Error("Invalid forward_id");
+  }
+
+  const target = await resolveForwardTarget(rawForwardId, bridge, eventTranslator);
+  if (!target) {
+    throw new Error("Invalid or unknown forward_id");
+  }
+
+  if (!bridge || !bridge.session) {
+    throw new Error("Session not ready");
+  }
+  const msgService = bridge.session.getMsgService();
+  if (!msgService || typeof msgService.getMultiMsg !== "function") {
+    throw new Error("KernelMsgService.getMultiMsg is not available");
+  }
+
+  const peer = { chatType: target.chatType, peerUid: target.peerUid, guildId: "" };
+  const res = await msgService.getMultiMsg(peer, target.rootMsgId, target.parentMsgId);
+  if (
+    res &&
+    typeof res.result === "number" &&
+    res.result !== 0 &&
+    (!Array.isArray(res.msgList) || res.msgList.length === 0)
+  ) {
+    throw new Error(res.errMsg || `getMultiMsg failed (result=${res.result})`);
+  }
+
+  const rawList = Array.isArray(res && res.msgList) ? res.msgList : (Array.isArray(res) ? res : []);
+  const uinResolver =
+    eventTranslator && typeof eventTranslator.getUinByUid === "function"
+      ? (uid) => eventTranslator.getUinByUid(uid)
+      : null;
+  const mediaUrlBuilder =
+    eventTranslator && typeof eventTranslator.mediaUrlBuilder === "function"
+      ? eventTranslator.mediaUrlBuilder
+      : null;
+
+  // 子节点内若包含嵌套子合并转发，必须继承顶层宿主 peer 与 rootMsgId，并将 parentMsgId 替换为子节点 msgId
+  const inheritedForwardContext = {
+    chatType: target.chatType,
+    peerUid: target.peerUid,
+    rootMsgId: target.rootMsgId,
+  };
+
+  const entries = [];
+  const byMsgId = new Map();
+  const byNtSeq = new Map();
+
+  for (let i = 0; i < rawList.length; i++) {
+    const node = rawList[i];
+    if (!node || typeof node !== "object" || node.msgType === 5) continue;
+
+    if (node.senderUin && node.senderUid && eventTranslator && typeof eventTranslator.recordUinUid === "function") {
+      eventTranslator.recordUinUid(node.senderUin, node.senderUid);
+    }
+
+    let senderUinStr = toIdKey(node.senderUin);
+    if ((!senderUinStr || senderUinStr === "0") && node.senderUid && uinResolver) {
+      senderUinStr = toIdKey(uinResolver(node.senderUid));
+    }
+    if (
+      (!senderUinStr || senderUinStr === "0") &&
+      node.senderUid &&
+      bridge.selfInfo &&
+      bridge.selfInfo.uid &&
+      node.senderUid === bridge.selfInfo.uid
+    ) {
+      senderUinStr = toIdKey(bridge.selfInfo.uin);
+    }
+    const senderUinNum = toIdNum(senderUinStr);
+
+    const senderName =
+      firstNonEmptyStr([
+        node.sendMemberName,
+        node.senderMemberName,
+        node.sendNickName,
+        node.nickName,
+        node.peerName,
+      ]) || (senderUinNum > 0 ? toIdKey(senderUinNum) : "");
+
+    const customAvatar = typeof node.avatarUrl === "string" ? node.avatarUrl.trim() : "";
+    const avatarUrl =
+      customAvatar ||
+      (senderUinNum > 0 ? `https://q.qlogo.cn/headimg_dl?dst_uin=${senderUinNum}&spec=640` : "");
+
+    const rawTime = toIdNum(node.msgTime);
+    const time = rawTime >= 0 ? rawTime : 0;
+
+    const ntSeqNum = toIdNum(node.msgSeq);
+    const messageSeq = Number.isSafeInteger(ntSeqNum) && ntSeqNum > 0 ? ntSeqNum : entries.length + 1;
+
+    const nodeMsgId = ensureStr(node.msgId, "");
+    const nodeChatType = toIdNum(node.chatType) > 0 ? toIdNum(node.chatType) : target.chatType;
+    const nodePeerUid =
+      typeof node.peerUid === "string" && node.peerUid !== "" && node.peerUid !== "0"
+        ? node.peerUid
+        : target.peerUid;
+
+    const effectiveMsg = {
+      ...node,
+      chatType: nodeChatType,
+      peerUid: nodePeerUid,
+      msgId: nodeMsgId,
+    };
+
+    const childParentMsgId = nodeMsgId && nodeMsgId !== "0" ? nodeMsgId : target.parentMsgId;
+    const segments = ntToMilky(node.elements, effectiveMsg, uinResolver, mediaUrlBuilder, {
+      forwardContext: inheritedForwardContext,
+      parentMsgId: childParentMsgId,
+      inForwardedMsg: true,
+    });
+
+    const entry = {
+      messageSeq,
+      senderId: senderUinNum,
+      senderName,
+      avatarUrl,
+      time,
+      segments,
+      rawElements: node.elements,
+    };
+    entries.push(entry);
+
+    if (nodeMsgId && nodeMsgId !== "0" && !byMsgId.has(nodeMsgId)) {
+      byMsgId.set(nodeMsgId, entry);
+    }
+    const nodeNtSeqStr = ensureStr(node.msgSeq, "");
+    if (nodeNtSeqStr && nodeNtSeqStr !== "0" && !byNtSeq.has(nodeNtSeqStr)) {
+      byNtSeq.set(nodeNtSeqStr, entry);
+    }
+  }
+
+  // 回填合并转发内部 reply 段的引用目标序号与摘要内容
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const replyElements = Array.isArray(entry.rawElements)
+      ? entry.rawElements.filter((e) => e && e.replyElement)
+      : [];
+    let rIdx = 0;
+    for (let s = 0; s < entry.segments.length; s++) {
+      const seg = entry.segments[s];
+      if (seg.type !== "reply") continue;
+      const replyEl = replyElements[rIdx++]?.replyElement;
+      if (!replyEl) continue;
+
+      const directRefId = ensureStr(replyEl.replayMsgId || replyEl.replyMsgId, "");
+      const recordRefId = ensureStr(replyEl.sourceMsgIdInRecords, "");
+      const replyNtSeq = ensureStr(replyEl.replayMsgSeq || replyEl.replyMsgSeq, "");
+
+      const refEntry =
+        (directRefId && directRefId !== "0" && byMsgId.get(directRefId)) ||
+        (recordRefId && recordRefId !== "0" && byMsgId.get(recordRefId)) ||
+        (replyNtSeq && replyNtSeq !== "0" && byNtSeq.get(replyNtSeq)) ||
+        null;
+
+      if (refEntry) {
+        if (seg.data.message_seq <= 0) seg.data.message_seq = refEntry.messageSeq;
+        if ((!seg.data.sender_id || seg.data.sender_id <= 0) && refEntry.senderId > 0) {
+          seg.data.sender_id = refEntry.senderId;
+        }
+        if (!seg.data.sender_name && refEntry.senderName) {
+          seg.data.sender_name = refEntry.senderName;
+        }
+        if ((!seg.data.time || seg.data.time <= 0) && refEntry.time > 0) {
+          seg.data.time = refEntry.time;
+        }
+        if (!Array.isArray(seg.data.segments) || seg.data.segments.length === 0) {
+          seg.data.segments = refEntry.segments.filter((item) => item.type !== "reply");
+        }
+      } else if (seg.data.message_seq <= 0) {
+        const fallbackSeq = toIdNum(replyNtSeq);
+        if (Number.isSafeInteger(fallbackSeq) && fallbackSeq > 0) {
+          seg.data.message_seq = fallbackSeq;
+        }
+      }
+    }
+  }
+
+  const messages = entries.map((entry) => ({
+    message_seq: entry.messageSeq,
+    sender_name: entry.senderName,
+    avatar_url: entry.avatarUrl,
+    time: entry.time,
+    segments: entry.segments,
+  }));
+
+  return { messages };
+};
 handlers.mark_message_as_read = async () => ({});
 handlers.send_profile_like = async () => ({});
 handlers.delete_friend = async () => ({});

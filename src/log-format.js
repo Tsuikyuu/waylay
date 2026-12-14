@@ -107,9 +107,20 @@ function formatSegmentsSummary(segments, maxLen = MAX_TEXT_PREVIEW) {
         parts.push(sizeStr ? `[文件: ${fname} (${sizeStr})]` : `[文件: ${fname}]`);
         break;
       }
-      case "forward":
-        parts.push("[合并转发]");
+      case "forward": {
+        const title = typeof d.title === "string" ? d.title.replace(/\s+/g, " ").trim() : "";
+        const summary = typeof d.summary === "string" ? d.summary.replace(/\s+/g, " ").trim() : "";
+        if (title && summary) {
+          parts.push(`[合并转发: ${title} (${summary})]`);
+        } else if (title) {
+          parts.push(`[合并转发: ${title}]`);
+        } else if (summary) {
+          parts.push(`[合并转发 (${summary})]`);
+        } else {
+          parts.push("[合并转发]");
+        }
         break;
+      }
       case "light_app":
         parts.push(d.app_name ? `[卡片: ${d.app_name}]` : "[卡片消息]");
         break;
@@ -359,6 +370,16 @@ function formatMilkyApiLog({ action, params = {}, result, error, durationMs, sou
       return {
         tag: "milky",
         text: `${prefix}查询消息 · #${params.message_seq || "?"}${preview}${timePart}`,
+        detail,
+      };
+    }
+
+    case "get_forwarded_messages": {
+      const fid = clipText(String(params.forward_id || "?"), 48);
+      const count = Array.isArray(result && result.messages) ? result.messages.length : 0;
+      return {
+        tag: "milky",
+        text: `${prefix}查询合并转发 · ${fid} -> 返回 ${count} 条${timePart}`,
         detail,
       };
     }

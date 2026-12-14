@@ -51,6 +51,7 @@ class MilkyAdapter {
     this.wsClients = new Set();
     this.eventSubscribers = new Set();
     this._pendingDownloads = new Map();
+    this._pendingOriginDownloads = new Map();
     this.stats = { eventsTotal: 0, apiCallsTotal: 0 };
     this._memberPreloaded = false;
     const rawPingMs = Number(config.wsPingInterval);
@@ -316,10 +317,32 @@ class MilkyAdapter {
       } catch {}
     }
 
-    if (!this.bridge || !this.bridge.session) {
-      throw new Error("NTQQ session not ready");
+    const hasOriginFallback = typeof entry.originUrl === "string" && /^https?:\/\//i.test(entry.originUrl);
+    let kernelError = null;
+
+    if (this.bridge && this.bridge.session && typeof this.bridge.session.getMsgService === "function") {
+      const configuredKernelTimeout = Number(this.config && this.config.mediaKernelTimeoutMs);
+      const kernelTimeoutMs =
+        Number.isFinite(configuredKernelTimeout) && configuredKernelTimeout > 0
+          ? configuredKernelTimeout
+          : (entry.isForwarded || hasOriginFallback ? 4000 : 15000);
+      try {
+        return await this._downloadViaKernel(entry, kernelTimeoutMs);
+      } catch (e) {
+        kernelError = e;
+      }
+    } else {
+      kernelError = new Error("NTQQ session not ready");
     }
 
+    if (hasOriginFallback) {
+      return await this._downloadViaOriginUrl(entry);
+    }
+
+    throw kernelError || new Error("Rich media download failed");
+  }
+
+  async _downloadViaKernel(entry, timeoutMs) {
     const inflight = this._pendingDownloads.get(entry.key);
     if (inflight) {
       return await inflight.promise;
@@ -335,7 +358,7 @@ class MilkyAdapter {
     const timer = setTimeout(() => {
       this._pendingDownloads.delete(entry.key);
       rejectFn(new Error("Rich media download timed out"));
-    }, 15000);
+    }, timeoutMs);
 
     this._pendingDownloads.set(entry.key, {
       promise,
@@ -370,6 +393,44 @@ class MilkyAdapter {
     }
 
     return await promise;
+  }
+
+  async _downloadViaOriginUrl(entry) {
+    const inflight = this._pendingOriginDownloads.get(entry.key);
+    if (inflight) {
+      return await inflight;
+    }
+
+    const configuredOriginTimeout = Number(this.config && this.config.mediaOriginTimeoutMs);
+    const originTimeoutMs =
+      Number.isFinite(configuredOriginTimeout) && configuredOriginTimeout > 0 ? configuredOriginTimeout : 5000;
+
+    const task = (async () => {
+      const resp = await fetch(entry.originUrl, {
+        signal: AbortSignal.timeout(originTimeoutMs),
+      });
+      if (!resp.ok) {
+        throw new Error(`Origin media HTTP ${resp.status}`);
+      }
+      const buf = Buffer.from(await resp.arrayBuffer());
+      if (buf.length === 0) {
+        throw new Error("Origin media response is empty");
+      }
+      if (entry.filePath) {
+        try {
+          await fs.promises.mkdir(path.dirname(entry.filePath), { recursive: true });
+          await fs.promises.writeFile(entry.filePath, buf);
+        } catch {}
+      }
+      return buf;
+    })();
+
+    this._pendingOriginDownloads.set(entry.key, task);
+    try {
+      return await task;
+    } finally {
+      this._pendingOriginDownloads.delete(entry.key);
+    }
   }
 
   async _onRichMediaDownloaded(data) {

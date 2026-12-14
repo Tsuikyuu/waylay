@@ -27,6 +27,28 @@ test("formatSegmentsSummary 将混合消息段转换为简洁人类可读文本"
     { type: "file", data: { file_name: "menu.pdf", file_size: 2048 } },
   ]);
   assert.strictEqual(text, "[回复 #431218] @10001 晚上吃什么？ 火锅吗 [图片] [滑稽] [吃瓜] [文件: menu.pdf (2.0 KB)]");
+
+  const forwardFull = formatSegmentsSummary([
+    {
+      type: "forward",
+      data: {
+        forward_id: "wf1.test",
+        title: "群聊的聊天记录",
+        preview: ["Alice: hi"],
+        summary: "查看3条转发消息",
+      },
+    },
+  ]);
+  assert.strictEqual(forwardFull, "[合并转发: 群聊的聊天记录 (查看3条转发消息)]");
+  assert.strictEqual(
+    formatSegmentsSummary([{ type: "forward", data: { title: "私聊的聊天记录" } }]),
+    "[合并转发: 私聊的聊天记录]"
+  );
+  assert.strictEqual(
+    formatSegmentsSummary([{ type: "forward", data: { summary: "查看5条转发消息" } }]),
+    "[合并转发 (查看5条转发消息)]"
+  );
+  assert.strictEqual(formatSegmentsSummary([{ type: "forward", data: {} }]), "[合并转发]");
 });
 
 test("formatMilkyEventLog 格式化群聊消息、撤回、禁言及空数据兜底", () => {
@@ -104,6 +126,20 @@ test("formatMilkyApiLog 格式化发送消息、历史查询与失败日志", ()
   });
   assert.strictEqual(errLog.tag, "milky");
   assert.strictEqual(errLog.text, "API 失败 · send_private_message · 用户 10001 · Session not ready · 3ms");
+
+  const fwdApiLog = formatMilkyApiLog({
+    action: "get_forwarded_messages",
+    params: { forward_id: "wf1.WzIsIjcyMTgwMDEzNCIsIjc3MDAwMDEiXQ" },
+    result: { messages: [{}, {}] },
+    durationMs: 18,
+    source: "api",
+    translator: fakeTranslator,
+  });
+  assert.strictEqual(fwdApiLog.tag, "milky");
+  assert.strictEqual(
+    fwdApiLog.text,
+    "查询合并转发 · wf1.WzIsIjcyMTgwMDEzNCIsIjc3MDAwMDEiXQ -> 返回 2 条 · 18ms"
+  );
 });
 
 test("formatKernelEventDebug 提炼底层 NTQQ 回调摘要并保留详情", () => {

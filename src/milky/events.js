@@ -313,14 +313,28 @@ class MilkyEventTranslator {
       peerKey = toIdKey(candidatePeer);
     }
 
-    // 先确保内嵌引用副本（msg.records）可被解析为稳定的 message_seq
+    const effectivePeerUid =
+      typeof msg.peerUid === "string" && msg.peerUid !== "" && msg.peerUid !== "0"
+        ? msg.peerUid
+        : (msg.chatType === 2 ? peerKey : (this.getUidByUin(peerKey) || peerKey));
+
+    // 先确保内嵌引用副本（msg.records）可被解析为稳定的 message_seq，并补齐宿主 chatType/peerUid 以便生成自包含 forward_id
     if (!isRecordCopy && Array.isArray(msg.records)) {
       for (let r = 0; r < msg.records.length; r++) {
         const rec = msg.records[r];
         if (!rec || !rec.msgId) continue;
+        const recChatType = toIdNum(rec.chatType) > 0 ? rec.chatType : msg.chatType;
+        const recPeerUid =
+          typeof rec.peerUid === "string" && rec.peerUid !== "" && rec.peerUid !== "0"
+            ? rec.peerUid
+            : effectivePeerUid;
+        const normalizedRec =
+          rec.chatType === recChatType && rec.peerUid === recPeerUid
+            ? rec
+            : { ...rec, chatType: recChatType, peerUid: recPeerUid };
         const recNtSeq = ensureStr(rec.msgSeq, "0");
-        if (this.resolveNtSeq(rec.chatType || msg.chatType, peerKey, recNtSeq) <= 0) {
-          this.toIncomingMessage(rec, { isRecordCopy: true, fallbackPeerId: peerKey });
+        if (this.resolveNtSeq(recChatType, peerKey, recNtSeq) <= 0) {
+          this.toIncomingMessage(normalizedRec, { isRecordCopy: true, fallbackPeerId: peerKey });
         }
       }
     }
@@ -347,17 +361,30 @@ class MilkyEventTranslator {
     }
     this.recordNtSeq(msg.chatType, peerKey, ntMsgSeq, seq);
 
-    const segments = ntToMilky(msg.elements, msg, (uid) => this.getUinByUid(uid), this.mediaUrlBuilder);
+    const forwardContext =
+      msg.chatType && effectivePeerUid && msgIdStr && msgIdStr !== "0"
+        ? { chatType: msg.chatType, peerUid: effectivePeerUid, rootMsgId: msgIdStr }
+        : undefined;
 
-    // 回填引用回复段的 message_seq（优先匹配真实 msgId，其次匹配会话内 replayMsgSeq）
+    const segments = ntToMilky(
+      msg.elements,
+      msg,
+      (uid) => this.getUinByUid(uid),
+      this.mediaUrlBuilder,
+      forwardContext ? { forwardContext } : undefined
+    );
+
+    // 回填引用回复段的 message_seq 与已知引用元数据（优先匹配真实 msgId，其次匹配会话内 replayMsgSeq）
+    let replyIdx = 0;
+    const replyElements = Array.isArray(msg.elements) ? msg.elements.filter((e) => e && e.replyElement) : [];
     for (let s = 0; s < segments.length; s++) {
       const seg = segments[s];
       if (seg.type === "reply") {
-        const replyEl = msg.elements?.find((e) => e.replyElement)?.replyElement;
+        const replyEl = replyElements[replyIdx++]?.replyElement;
         if (replyEl) {
-          const directRefId = ensureStr(replyEl.replayMsgId, "");
+          const directRefId = ensureStr(replyEl.replayMsgId || replyEl.replyMsgId, "");
           const recordRefId = ensureStr(replyEl.sourceMsgIdInRecords, "");
-          const replyNtSeq = ensureStr(replyEl.replayMsgSeq, "0");
+          const replyNtSeq = ensureStr(replyEl.replayMsgSeq || replyEl.replyMsgSeq, "0");
           let refSeq = 0;
           if (directRefId !== "" && directRefId !== "0" && this._msgIdToSeq.has(directRefId)) {
             refSeq = this._msgIdToSeq.get(directRefId);
@@ -369,6 +396,25 @@ class MilkyEventTranslator {
           }
           if (refSeq > 0) {
             seg.data.message_seq = refSeq;
+            const cachedRef = this.getCachedMsg(refSeq);
+            if (cachedRef) {
+              if ((!seg.data.sender_id || seg.data.sender_id <= 0) && cachedRef.sender_id > 0) {
+                seg.data.sender_id = cachedRef.sender_id;
+              }
+              if ((!seg.data.time || seg.data.time <= 0) && cachedRef.time > 0) {
+                seg.data.time = cachedRef.time;
+              }
+              if ((!Array.isArray(seg.data.segments) || seg.data.segments.length === 0) && Array.isArray(cachedRef.segments)) {
+                seg.data.segments = cachedRef.segments.filter((item) => item.type !== "reply");
+              }
+              if (!seg.data.sender_name) {
+                const refName =
+                  (cachedRef.group_member && (cachedRef.group_member.card || cachedRef.group_member.nickname)) ||
+                  (cachedRef.friend && (cachedRef.friend.remark || cachedRef.friend.nickname)) ||
+                  "";
+                if (refName) seg.data.sender_name = refName;
+              }
+            }
           }
         }
       }
